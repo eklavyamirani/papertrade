@@ -15,6 +15,7 @@ COPY --from=build /opt/venv /opt/venv
 # (yfinance keeps its timezone cache under XDG_CACHE_HOME).
 ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     HOME=/tmp XDG_CACHE_HOME=/tmp/cache PORT=8080
+WORKDIR /tmp
 USER 10001:10001
 EXPOSE 8080
 ENTRYPOINT ["papertrade"]
