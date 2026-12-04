@@ -1,0 +1,93 @@
+{% extends "base.html" %}
+{% block title %}{{ a.name }} · papertrade{% endblock %}
+{% block body %}
+<h1>{{ a.name }} <span class="badge">{{ a.kind }}</span></h1>
+{% if a.margin_call %}<div class="flash error">Margin call: equity is below the maintenance requirement. Close or reduce positions.</div>{% endif %}
+{% for w in a.warnings %}<div class="flash error">{{ w }}</div>{% endfor %}
+
+<div class="stats">
+  <div class="stat"><div class="label">Equity</div><div class="value" data-testid="equity">${{ a.equity | money }}</div></div>
+  <div class="stat"><div class="label">P&amp;L</div><div class="value {{ 'pos' if a.pnl_total >= 0 else 'neg' }}">{{ a.pnl_total | signed }}</div></div>
+  <div class="stat"><div class="label">Cash</div><div class="value">${{ a.cash | money }}</div></div>
+  <div class="stat"><div class="label">Margin req.</div><div class="value">${{ a.margin_requirement | money }}</div></div>
+  <div class="stat"><div class="label">Excess liquidity</div><div class="value">${{ a.excess_liquidity | money }}</div></div>
+  <div class="stat"><div class="label">Stock buying power</div><div class="value">${{ a.stock_buying_power | money }}</div></div>
+</div>
+<p class="muted">Stocks/options market {{ 'open' if a.market.equities_open else 'closed' }} ·
+  futures {{ 'open' if a.market.futures_open else 'closed' }} · data: {{ a.market.data }}</p>
+
+<h2>Trade</h2>
+<form method="post" action="/accounts/{{ a.id }}/orders" class="ticket" data-testid="ticket">
+  <label>Symbol <input name="symbol" required placeholder="AAPL, AAPL260116C00150000, /ES" size="22"></label>
+  <label>Side <select name="side"><option value="buy">Buy</option><option value="sell">Sell</option></select></label>
+  <label>Quantity <input name="quantity" type="number" min="0.0001" step="any" required value="1" style="width:7rem"></label>
+  <label>Type
+    <select name="order_type"><option value="market">Market</option><option value="limit">Limit</option>
+      <option value="stop">Stop</option><option value="stop_limit">Stop limit</option></select></label>
+  <label>Limit <input name="limit_price" type="number" step="any" style="width:7rem"></label>
+  <label>Stop <input name="stop_price" type="number" step="any" style="width:7rem"></label>
+  <label>Time in force <select name="tif"><option value="day">Day</option><option value="gtc">GTC</option></select></label>
+  <button>Place order</button>
+</form>
+<p class="muted">Spreads and other multi-leg orders: ask Claude, or use <code>place_order</code> over MCP.</p>
+
+<h2>Positions</h2>
+{% if a.positions %}
+<div class="scroll"><table data-testid="positions">
+  <tr><th class="l">Symbol</th><th class="l">Description</th><th>Qty</th><th>Avg</th><th>Price</th><th>Value</th><th>Unrealized</th><th>Realized</th></tr>
+  {% for p in a.positions %}
+  <tr>
+    <td class="l mono"><a href="/market?symbol={{ p.symbol | urlencode }}">{{ p.symbol }}</a></td>
+    <td class="l">{{ p.description }}</td>
+    <td>{{ p.qty | num(0) if p.qty == p.qty|int else p.qty }}</td>
+    <td>{{ p.avg_price | num(2) }}</td>
+    <td>{{ p.price | num(2) if p.priced else '—' }}</td>
+    <td>{{ p.market_value | money if p.market_value is not none else ('notional ' ~ (p.notional | money)) }}</td>
+    <td class="{{ 'pos' if (p.unrealized_pnl or 0) >= 0 else 'neg' }}">{{ p.unrealized_pnl | signed }}</td>
+    <td>{{ p.realized_pnl | signed }}</td>
+  </tr>
+  {% endfor %}
+</table></div>
+{% else %}<p class="muted">No positions.</p>{% endif %}
+
+<h2>Orders</h2>
+{% if orders %}
+<div class="scroll"><table>
+  <tr><th class="l">Created</th><th class="l">Legs</th><th class="l">Type</th><th>Limit</th><th>Stop</th><th class="l">Status</th><th>Fill</th><th></th></tr>
+  {% for o in orders %}
+  <tr>
+    <td class="l">{{ o.created_at | et }}</td>
+    <td class="l">{% for l in o.legs %}{{ l.side }} {{ l.quantity | num(0) if l.quantity == l.quantity|int else l.quantity }} <span class="mono">{{ l.symbol }}</span>{% if not loop.last %}<br>{% endif %}{% endfor %}</td>
+    <td class="l">{{ o.order_type }} {{ o.tif }}</td>
+    <td>{{ o.limit_price | num(2) }}</td><td>{{ o.stop_price | num(2) }}</td>
+    <td class="l"><span class="badge {{ o.status }}">{{ o.status }}</span>{% if o.reason %} <span class="muted">{{ o.reason }}</span>{% endif %}</td>
+    <td>{{ o.net_price | num(4) }}</td>
+    <td>{% if o.status == 'open' %}<form class="inline" method="post" action="/orders/{{ o.id }}/cancel">
+      <input type="hidden" name="back" value="/accounts/{{ a.id }}"><button class="secondary small">Cancel</button></form>{% endif %}</td>
+  </tr>
+  {% endfor %}
+</table></div>
+{% else %}<p class="muted">No orders yet.</p>{% endif %}
+
+{% if chart %}<h2>Equity (end of day)</h2>{{ chart | safe }}{% endif %}
+
+<h2>Activity</h2>
+{% if activity %}
+<div class="scroll"><table>
+  <tr><th class="l">Time</th><th class="l">Kind</th><th class="l">Symbol</th><th>Qty</th><th>Price</th><th>Cash</th><th>Realized</th><th class="l">Note</th></tr>
+  {% for e in activity %}
+  <tr><td class="l">{{ e.ts | et }}</td><td class="l">{{ e.kind }}</td><td class="l mono">{{ e.symbol or '' }}</td>
+      <td>{{ e.qty if e.qty else '' }}</td><td>{{ e.price | num(2) if e.price else '' }}</td>
+      <td>{{ e.cash | signed if e.cash else '' }}</td><td>{{ e.realized_pnl | signed if e.realized_pnl else '' }}</td>
+      <td class="l muted">{{ e.note or '' }}</td></tr>
+  {% endfor %}
+</table></div>
+{% endif %}
+
+<details style="margin-top:2rem"><summary>Reset this account</summary>
+  <form method="post" action="/accounts/{{ a.id }}/reset" class="ticket" style="margin-top:.5rem">
+    <label>Type <code>reset</code> to erase positions, orders and history <input name="confirm" autocomplete="off"></label>
+    <button class="secondary">Reset</button>
+  </form>
+</details>
+{% endblock %}

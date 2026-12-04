@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}Backtests · papertrade{% endblock %}
+{% block body %}
+<h1>Backtests</h1>
+<div class="grid2">
+{% for s in strategies %}
+  <form method="post" action="/backtests" class="card stack" data-testid="strategy-{{ s.name }}">
+    <h3>{{ s.name }}</h3>
+    <p class="muted" style="margin:.2rem 0 .6rem">{{ s.description }}{% if s.notes %} {{ s.notes }}{% endif %}</p>
+    <input type="hidden" name="strategy" value="{{ s.name }}">
+    <div class="ticket">
+      <label>Symbols ({{ s.min_symbols }}–{{ s.max_symbols }})
+        <input name="symbols" required value="{{ {'futures_trend': '/MES1', 'momentum_rotation': 'SPY,EFA,IEF,GLD', 'sma_crossover': 'SPY'}.get(s.name, 'SPY') }}" size="18"></label>
+      <label>Start <input name="start" type="date" value="2015-01-02" required></label>
+      <label>End <input name="end" type="date" value="{{ today }}"></label>
+      <label>Cash <input name="cash" type="number" value="100000" min="1000" step="1000" style="width:8rem"></label>
+      {% for k, v in s.params.items() %}
+        {% if v is sameas true or v is sameas false %}
+        <label>{{ k }} <input type="checkbox" name="p_{{ k }}" {% if v %}checked{% endif %}></label>
+        {% else %}
+        <label>{{ k }} <input name="p_{{ k }}" value="{{ v }}" style="width:6rem"></label>
+        {% endif %}
+      {% endfor %}
+      <button>Run</button>
+    </div>
+  </form>
+{% endfor %}
+</div>
+
+<h2>Saved runs</h2>
+{% if runs %}
+<div class="scroll"><table>
+  <tr><th class="l">When</th><th class="l">Strategy</th><th class="l">Symbols</th><th class="l">Params</th><th>Return</th><th>CAGR</th><th>Sharpe</th><th>Max DD</th><th>Benchmark</th></tr>
+  {% for r in runs %}
+  <tr><td class="l">{{ r.created_at | et }}</td><td class="l"><a href="/backtests/{{ r.id }}">{{ r.strategy }}</a></td>
+      <td class="l">{{ r.symbols | join(', ') }}</td><td class="l mono">{{ r.params | tojson }}</td>
+      <td>{{ r.summary.total_return_pct }}%</td><td>{{ r.summary.cagr_pct }}%</td><td>{{ r.summary.sharpe }}</td>
+      <td>{{ r.summary.max_drawdown_pct }}%</td><td>{{ r.summary.benchmark_return_pct if r.summary.benchmark_return_pct is not none else '' }}{% if r.summary.benchmark_return_pct is not none %}%{% endif %}</td></tr>
+  {% endfor %}
+</table></div>
+{% else %}<p class="muted">No runs yet.</p>{% endif %}
+<p class="muted">Daily bars; market orders fill at the next open. Options are modelled with Black-Scholes (not historical quotes).
+Futures use continuous series without roll costs. Past performance says little about the future.</p>
+{% endblock %}

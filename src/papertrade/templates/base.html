@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}papertrade{% endblock %}</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<header>
+  <a class="brand" href="/">papertrade</a>
+  {% if user %}
+  <nav>
+    <a href="/" {% if request.url.path == '/' %}class="active"{% endif %}>Accounts</a>
+    <a href="/market" {% if request.url.path.startswith('/market') %}class="active"{% endif %}>Market</a>
+    <a href="/backtests" {% if request.url.path.startswith('/backtests') %}class="active"{% endif %}>Backtests</a>
+    <a href="/connect" {% if request.url.path == '/connect' %}class="active"{% endif %}>Connect Claude</a>
+  </nav>
+  <span class="muted">{{ user.name }}</span>
+  {% if not settings.dev_mode %}
+  <form class="inline" method="post" action="/logout"><button class="secondary small">Sign out</button></form>
+  {% endif %}
+  {% endif %}
+</header>
+<main>
+  {% if flash %}<div class="flash {{ flash.kind }}">{{ flash.msg }}</div>{% endif %}
+  {% block body %}{% endblock %}
+</main>
+</body>
+</html>

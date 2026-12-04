@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Connect Claude · papertrade{% endblock %}
+{% block body %}
+<h1>Connect Claude</h1>
+<p>papertrade is an MCP server. Add it once and Claude can look up quotes and option chains, place
+and manage paper orders, review your accounts and run backtests, from the Claude apps (desktop,
+web, phone) and Claude Code.</p>
+
+<h2>Claude apps</h2>
+<ol>
+  <li>Settings → Connectors → <b>Add custom connector</b>.</li>
+  <li>Name it <i>papertrade</i> and paste the URL:
+    <div class="copy"><span class="mono" data-testid="mcp-url">{{ mcp_url }}</span></div></li>
+  <li>Click <b>Connect</b>: sign in with your passkey on the sign-in page and approve.</li>
+</ol>
+
+<h2>Claude Code</h2>
+<div class="copy"><span class="mono">claude mcp add --transport http papertrade {{ mcp_url }}</span></div>
+<p class="muted">Then run <code>/mcp</code> in Claude Code and choose papertrade to sign in.</p>
+
+<h2>Things to ask</h2>
+<ul>
+  <li>“Open a $50k margin account called Learning and buy 10 shares of SPY.”</li>
+  <li>“Show me the SPY option chain 30 days out and explain the greeks of the 0.30-delta put.”</li>
+  <li>“Sell a 1-lot put credit spread on QQQ about 5% out of the money, preview it first.”</li>
+  <li>“Backtest a covered call on SPY since 2015 and compare it with buy and hold.”</li>
+  <li>“Buy one /MES contract and explain how daily settlement will change my cash.”</li>
+</ul>
+<p class="muted">Paper trading only. Claude's answers are educational, not financial advice.</p>
+{% endblock %}

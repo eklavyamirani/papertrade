@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Accounts</h1>
+{% if accounts %}
+<div class="cards">
+  {% for a in accounts %}
+  <a class="card" href="/accounts/{{ a.id }}" style="text-decoration:none;color:inherit" data-testid="account-card">
+    <h3>{{ a.name }} <span class="badge">{{ a.kind }}</span></h3>
+    {% if a.equity is not none %}
+    <div class="stat" style="border:0;padding:0">
+      <div class="label">Equity</div>
+      <div class="value">${{ a.equity | money }}</div>
+    </div>
+    <div class="{{ 'pos' if a.pnl_total >= 0 else 'neg' }}">{{ a.pnl_total | signed }} ({{ a.pnl_total_pct | num(2) }}%)</div>
+    <div class="muted">{{ a.positions | length }} positions · {{ a.open_orders | length }} open orders</div>
+    {% if a.margin_call %}<div class="warn">Margin call</div>{% endif %}
+    {% else %}<div class="muted">Prices unavailable right now</div>{% endif %}
+  </a>
+  {% endfor %}
+</div>
+{% else %}
+<p class="muted">No accounts yet. Create one to start trading, or ask Claude to.</p>
+{% endif %}
+
+<h2>New account</h2>
+<form method="post" action="/accounts" class="ticket">
+  <label>Name <input name="name" required maxlength="80" placeholder="Main"></label>
+  <label>Type
+    <select name="kind"><option value="margin">Margin (shorts, naked options, futures)</option><option value="cash">Cash</option></select>
+  </label>
+  <label>Starting cash <input name="cash" type="number" min="1000" step="1000" value="100000"></label>
+  <button>Create</button>
+</form>
+
+{% if backtests %}
+<h2>Recent backtests</h2>
+<div class="scroll"><table>
+  <tr><th>Strategy</th><th class="l">Symbols</th><th>Period</th><th>Return</th><th>CAGR</th><th>Sharpe</th><th>Max DD</th></tr>
+  {% for r in backtests %}
+  <tr><td><a href="/backtests/{{ r.id }}">{{ r.strategy }}</a></td><td class="l">{{ r.symbols | join(', ') }}</td>
+      <td>{{ r.start }} – {{ r.end }}</td><td>{{ r.summary.total_return_pct }}%</td><td>{{ r.summary.cagr_pct }}%</td>
+      <td>{{ r.summary.sharpe }}</td><td>{{ r.summary.max_drawdown_pct }}%</td></tr>
+  {% endfor %}
+</table></div>
+{% endif %}
+{% endblock %}

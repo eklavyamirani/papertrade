@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}{{ r.strategy }} backtest · papertrade{% endblock %}
+{% block body %}
+{% set m = r.metrics %}
+<h1>{{ r.strategy }} <span class="muted">{{ r.symbols | join(', ') }}</span></h1>
+<p class="muted">{{ m.start }} – {{ m.end }} · {{ m.years }} years · params <span class="mono">{{ r.params | tojson }}</span></p>
+<div class="stats">
+  <div class="stat"><div class="label">Total return</div><div class="value {{ 'pos' if m.total_return_pct >= 0 else 'neg' }}" data-testid="total-return">{{ m.total_return_pct }}%</div></div>
+  <div class="stat"><div class="label">CAGR</div><div class="value">{{ m.cagr_pct }}%</div></div>
+  <div class="stat"><div class="label">Sharpe</div><div class="value">{{ m.sharpe }}</div></div>
+  <div class="stat"><div class="label">Sortino</div><div class="value">{{ m.sortino }}</div></div>
+  <div class="stat"><div class="label">Max drawdown</div><div class="value neg">{{ m.max_drawdown_pct }}%</div></div>
+  <div class="stat"><div class="label">Volatility</div><div class="value">{{ m.volatility_pct }}%</div></div>
+  {% if m.benchmark_return_pct is defined %}<div class="stat"><div class="label">Benchmark {{ m.benchmark_symbol }}</div><div class="value">{{ m.benchmark_return_pct }}%</div></div>{% endif %}
+  {% if m.beta is defined %}<div class="stat"><div class="label">Beta / alpha</div><div class="value">{{ m.beta }} / {{ m.alpha_pct }}%</div></div>{% endif %}
+  <div class="stat"><div class="label">Win rate</div><div class="value">{{ m.win_rate_pct if m.win_rate_pct is not none else '—' }}{% if m.win_rate_pct is not none %}%{% endif %}</div></div>
+  <div class="stat"><div class="label">Fills</div><div class="value">{{ m.fills }}</div></div>
+</div>
+{{ chart | safe }}
+
+<h2>Trades (latest {{ [r.trades | length, 200] | min }})</h2>
+<div class="scroll"><table>
+  <tr><th class="l">Day</th><th class="l">Symbol</th><th>Qty</th><th>Price</th><th>Realized</th><th class="l">Kind</th><th class="l">Why</th></tr>
+  {% for t in (r.trades or [])[-200:] | reverse %}
+  <tr><td class="l">{{ t.day }}</td><td class="l mono">{{ t.symbol }}</td><td>{{ t.qty | num(0) }}</td><td>{{ t.price | num(2) }}</td>
+      <td class="{{ 'pos' if t.realized_pnl > 0 else ('neg' if t.realized_pnl < 0 else '') }}">{{ t.realized_pnl | signed if t.realized_pnl else '' }}</td>
+      <td class="l">{{ t.kind }}</td><td class="l muted">{{ t.tag }}</td></tr>
+  {% endfor %}
+</table></div>
+{% if r.notes %}<h2>Notes</h2><pre class="muted" style="white-space:pre-wrap">{{ r.notes }}</pre>{% endif %}
+<form method="post" action="/backtests/{{ r.id }}/delete" style="margin-top:1.5rem"><button class="secondary small">Delete run</button></form>
+{% endblock %}

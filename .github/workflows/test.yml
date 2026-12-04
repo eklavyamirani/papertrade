@@ -1,0 +1,49 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: papertrade
+          POSTGRES_PASSWORD: owner
+          POSTGRES_DB: papertrade
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U papertrade" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PAPERTRADE_PG_OWNER_URL: postgresql://papertrade:owner@localhost:5432/papertrade
+      PAPERTRADE_PG_RUNTIME_URL: postgresql://papertrade_rt:rt@localhost:5432/papertrade
+      PAPERTRADE_PG_RUNTIME_ROLE: papertrade_rt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      # The platform's split roles: the owner migrates, a NOINHERIT runtime role serves.
+      - name: Runtime role
+        run: |
+          PGPASSWORD=owner psql -h localhost -U papertrade -d papertrade -v ON_ERROR_STOP=1 -c \
+            "create role papertrade_rt login password 'rt' noinherit nobypassrls; revoke create on schema public from public;"
+      - run: pip install -e ".[dev]"
+      - run: pytest -q -rs
+      - name: Image builds and runs read-only as uid 10001
+        run: |
+          docker build -t papertrade:ci .
+          docker run -d --name pt --read-only --tmpfs /tmp -e DEV_USER=ci -e MARKET_DATA=synthetic \
+            -e APP_URL=http://localhost:8080 -p 8080:8080 papertrade:ci
+          for i in $(seq 30); do curl -fsS localhost:8080/health && break; sleep 1; done
+          test "$(docker exec pt id -u)" = 10001
+          curl -fsS localhost:8080/health

@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}Market · papertrade{% endblock %}
+{% block body %}
+<h1>Market</h1>
+<form method="get" action="/market" class="ticket">
+  <label>Symbol <input name="symbol" value="{{ symbol }}" placeholder="SPY, AAPL, /ES, AAPL260116C00150000" size="28" autofocus></label>
+  <button>Look up</button>
+</form>
+{% if error %}<div class="flash error" style="margin-top:1rem">{{ error }}</div>{% endif %}
+
+{% if quote %}
+<h2>{{ inst.describe() }}</h2>
+<div class="stats">
+  <div class="stat"><div class="label">Last</div><div class="value" data-testid="last">{{ quote.last | num(2) }}</div></div>
+  <div class="stat"><div class="label">Bid</div><div class="value">{{ quote.bid | num(2) if quote.bid else '—' }}</div></div>
+  <div class="stat"><div class="label">Ask</div><div class="value">{{ quote.ask | num(2) if quote.ask else '—' }}</div></div>
+  {% if inst.is_future %}<div class="stat"><div class="label">Multiplier</div><div class="value">{{ inst.multiplier | num(0) }}</div></div>{% endif %}
+</div>
+<p class="muted">{{ quote.source }}</p>
+{% if chart %}{{ chart | safe }}{% endif %}
+{% endif %}
+
+{% if expirations %}
+<h2>Options</h2>
+<form method="get" action="/market" class="ticket">
+  <input type="hidden" name="symbol" value="{{ symbol }}">
+  <label>Expiration <select name="expiry" onchange="this.form.submit()">
+    {% for e in expirations %}<option value="{{ e }}" {% if e == expiry %}selected{% endif %}>{{ e }} ({{ (e - today).days }}d)</option>{% endfor %}
+  </select></label>
+</form>
+{% if strikes %}
+<p class="muted">Underlying {{ und_px | num(2) }} · IV and greeks from Black-Scholes.</p>
+<div class="scroll"><table class="chain" data-testid="chain">
+  <tr><th>Call sym</th><th>Bid</th><th>Ask</th><th>IV</th><th>Δ</th><th>OI</th><th style="text-align:center">Strike</th><th>Δ</th><th>IV</th><th>Bid</th><th>Ask</th><th>Put sym</th></tr>
+  {% for k in strikes %}{% set c = calls.get(k) %}{% set p = puts.get(k) %}
+  <tr>
+    <td class="mono {{ 'itm' if und_px and k < und_px }}">{{ c.symbol if c else '' }}</td>
+    <td class="{{ 'itm' if und_px and k < und_px }}">{{ c.bid | num(2) if c and c.bid else '—' }}</td>
+    <td class="{{ 'itm' if und_px and k < und_px }}">{{ c.ask | num(2) if c and c.ask else '—' }}</td>
+    <td class="{{ 'itm' if und_px and k < und_px }}">{{ (c.iv * 100) | num(1) if c and c.iv else '' }}</td>
+    <td class="{{ 'itm' if und_px and k < und_px }}">{{ c.delta | num(2) if c and c.delta is not none else '' }}</td>
+    <td class="{{ 'itm' if und_px and k < und_px }}">{{ c.open_interest if c else '' }}</td>
+    <td class="strike">{{ k | num(2) }}</td>
+    <td class="{{ 'itm' if und_px and k > und_px }}">{{ p.delta | num(2) if p and p.delta is not none else '' }}</td>
+    <td class="{{ 'itm' if und_px and k > und_px }}">{{ (p.iv * 100) | num(1) if p and p.iv else '' }}</td>
+    <td class="{{ 'itm' if und_px and k > und_px }}">{{ p.bid | num(2) if p and p.bid else '—' }}</td>
+    <td class="{{ 'itm' if und_px and k > und_px }}">{{ p.ask | num(2) if p and p.ask else '—' }}</td>
+    <td class="mono {{ 'itm' if und_px and k > und_px }}">{{ p.symbol if p else '' }}</td>
+  </tr>
+  {% endfor %}
+</table></div>
+{% endif %}
+{% endif %}
+
+<h2>Futures</h2>
+<div class="scroll"><table>
+  <tr><th class="l">Root</th><th class="l">Contract</th><th>Multiplier</th><th>Tick</th><th>Tick value</th><th>Initial margin</th><th class="l">Front month</th></tr>
+  {% for f in futures %}
+  <tr><td class="l"><a href="/market?symbol=/{{ f.root }}">/{{ f.root }}</a></td><td class="l">{{ f.name }}</td>
+      <td>{{ f.multiplier | num(0) }}</td><td>{{ f.tick }}</td><td>${{ f.tick_value | num(2) }}</td>
+      <td>${{ f.initial_margin | money }}</td><td class="l mono">{{ ('/' ~ f.root) }}</td></tr>
+  {% endfor %}
+</table></div>
+<p class="muted">Margins are approximate. Every listed month is priced from Yahoo's continuous front-month series.</p>
+{% endblock %}
