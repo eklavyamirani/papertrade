@@ -12,7 +12,10 @@ No real money and no broker connection. Educational use only; nothing here is in
 - **Accounts:** any number per user, cash or margin, each with its own starting cash. Reset or
   archive at will.
 - **Stocks and ETFs:** fractional shares; market, limit, stop and stop-limit orders; day or
-  GTC. Market orders fill at the delayed quote with a spread-based slippage.
+  GTC. Market orders fill at the delayed ask (buys) or bid (sells); when the quote has no
+  bid/ask, at the last price ± 2 bps. Market-on-open (`tif=opg`) and market-on-close
+  (`tif=cls`) orders fill at the official open/close from the daily bar. Every fill records
+  its `price_source`: `bid_ask`, `last`, `open` or `close`.
 - **Options:** OCC symbols such as `AAPL261218C00150000`, up to four legs per order (verticals,
   straddles, iron condors, calendars). Net debit/credit limits. Expiry processing after the
   close: exercise and assignment for equity options, cash settlement for index options (SPX,
@@ -26,15 +29,34 @@ No real money and no broker connection. Educational use only; nothing here is in
   reason. Margin calls are flagged.
 - **Engine:** resting orders are checked every 20 s during the session. End-of-day jobs expire
   day orders, process option expiry, settle futures and snapshot equity.
+- **Calendar:** NYSE holidays and early closes (13:00 ET: the day after Thanksgiving, July 3
+  when July 4 falls on a Tuesday to Friday, December 24 when it is not the observed holiday).
+  The `market_clock` tool says whether equities or futures are open and when they next open
+  and close. Futures keep normal Globex hours on NYSE half days (CME's early halts are not
+  modelled).
 - **Backtests:** daily bars, with fills at the next open. Built-in strategies: buy-and-hold,
-  SMA crossover, RSI mean reversion, momentum rotation, covered call, the wheel and futures
-  trend. Parameter sweeps run up to 40 combinations. Metrics: CAGR, volatility, Sharpe,
+  SMA crossover, RSI mean reversion, momentum rotation, covered call, the wheel, futures
+  trend and close-to-open (overnight holding: buy at the close, sell at the next open; with the
+  intraday-only and buy-and-hold curves for comparison; stocks and ETFs only, since Yahoo's
+  futures daily bars are Globex sessions). Parameter sweeps run up to 40 combinations. Metrics: CAGR, volatility, Sharpe,
   Sortino, max drawdown, Calmar, win rate, profit factor, and alpha/beta against a benchmark.
 
 ## Model assumptions (read these before trusting a number)
 
 - **Market data** comes from Yahoo Finance (`yfinance`). Quotes are delayed about 15 minutes.
+  Stock, ETF and futures quotes (bid, ask, sizes, last, quote time) come from Yahoo's batch
+  quote endpoint (`/v7/finance/quote`, the one `Ticker.info` uses); option quotes come from
+  the chain. In `get_quotes`, `bid_ask: "unavailable"` (bid and ask null) means the feed has no
+  two-sided quote for the symbol right now: Yahoo sends none (often outside hours) or the
+  quote endpoint failed and the app fell back to `fast_info`, which has only the last price.
+  It does not mean the market is closed: use `market_clock`. `ts` is Yahoo's quote time.
   Option bid/ask can be zero outside market hours; the last price is used then.
+- **Opening/closing prices:** `tif=opg` fills at the session's official open from the daily
+  bar; if there is still no bar at 09:31 ET, at the quote's last price (`price_source: last`).
+  `tif=cls` fills at the official close from the daily bar 5 minutes after the close, or at the
+  last quote 10 minutes after it. Market-on-close orders are refused in the last 10 minutes
+  before the close; placed after the close they target the next session. Unfilled opg/cls
+  orders expire with the day orders.
 - **Futures** are priced from Yahoo's continuous front-month series (`ES=F`) for every listed
   month. Backtests on `/ES1` ignore roll costs.
 - **Option backtests** do not use historical option quotes, which aren't freely available.

@@ -10,7 +10,8 @@ from __future__ import annotations
 import secrets
 from datetime import UTC, date, datetime
 
-from sqlalchemy import (JSON, Boolean, Date, DateTime, Float, ForeignKey, Index, String, Text, create_engine, text)
+from sqlalchemy import (JSON, Boolean, Date, DateTime, Float, ForeignKey, Index, String, Text, create_engine, inspect,
+                        text)
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
@@ -72,6 +73,9 @@ class Order(Base):
     filled_at: Mapped[datetime | None] = mapped_column(nullable=True)
     fill_prices: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     net_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # where the fill price came from: open | close (official auction prints, opg/cls),
+    # bid_ask (the quote's bid/ask), last (last trade +/- slippage) or mixed (multi-leg)
+    price_source: Mapped[str | None] = mapped_column(String(12), nullable=True)
     commission: Mapped[float] = mapped_column(Float, default=0.0)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -139,6 +143,9 @@ class DailyRun(Base):
 
 TABLES = [t.name for t in Base.metadata.sorted_tables]
 
+# (table, column, SQL type): nullable columns added to existing tables, oldest first.
+ADDED_COLUMNS = [("orders", "price_source", "varchar(12)")]
+
 
 def sqlalchemy_url(url: str) -> str:
     """The platform injects postgres://... ; SQLAlchemy wants a driver name."""
@@ -168,6 +175,12 @@ def migrate(engine: Engine, runtime_role: str | None = None) -> list[str]:
     """
     Base.metadata.create_all(engine)
     done = [f"tables: {', '.join(TABLES)}"]
+    # Columns added after a table was first created (create_all only creates tables).
+    for table, column, ddl in ADDED_COLUMNS:
+        if column not in {c["name"] for c in inspect(engine).get_columns(table)}:
+            with engine.begin() as conn:
+                conn.execute(text(f"alter table {table} add column {column} {ddl}"))
+            done.append(f"added {table}.{column}")
     if runtime_role and engine.dialect.name == "postgresql":
         with engine.begin() as conn:
             role = conn.execute(text("select quote_ident(:r)"), {"r": runtime_role}).scalar_one()

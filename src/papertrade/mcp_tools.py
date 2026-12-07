@@ -4,7 +4,7 @@ backtesting tools, scoped to the signed-in user's accounts."""
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import wraps
 from typing import Annotated, Any, Literal
 
@@ -18,6 +18,7 @@ from mcp_types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from . import backtest as bt
+from . import clock
 from . import instruments as ins
 from .broker import Broker, BrokerError
 from .core import Leg, OrderSpec, OrderType, Side
@@ -34,9 +35,11 @@ Symbols: stocks AAPL; options in OCC form AAPL260116C00150000 (get them from get
 futures /ESH27 (root + month code + yy) or /ES for the front month; backtests use continuous
 futures like /ES1.
 
-Typical flow: list_accounts (create_account if none) -> get_quotes / get_option_chain ->
-preview_order -> place_order -> get_account. Orders fill against live quotes while the market
-is open (stocks/options 9:30-16:00 ET, futures Globex hours) and rest otherwise. For research,
+Typical flow: list_accounts (create_account if none) -> market_clock -> get_quotes /
+get_option_chain -> preview_order -> place_order -> get_account. Orders fill against live quotes
+while the market is open (stocks/options 9:30-16:00 ET, 13:00 on NYSE early-close days; futures
+Globex hours) and rest otherwise. tif=opg / tif=cls fill stocks at the official open / close.
+Use market_clock (not missing bid/ask) to tell whether a market is open. For research,
 list_strategies -> run_backtest (and sweep_backtest, mindful of overfitting).
 
 This is an educational tool. Do not present results as financial advice.
@@ -90,12 +93,31 @@ def build_mcp(broker: Broker, provider: Provider, store: BacktestStore, *, app_u
     @mcp.tool(annotations=RO)
     @_tool_errors
     async def get_quotes(symbols: Annotated[list[str], Field(max_length=25)]) -> dict:
-        """Latest quotes (delayed) for stocks, options (OCC) or futures."""
+        """Latest quotes (delayed) for stocks, options (OCC) or futures. `ts` is the quote
+        time (ISO, UTC). `bid_ask` is "available" or "unavailable": unavailable means the feed
+        has no two-sided quote for the symbol right now (outside hours, or the feed failed),
+        not that the market is closed; use market_clock for that."""
         parsed = [ins.parse(s).symbol for s in symbols]
         qs = await run(provider.quotes, parsed)
-        return {"quotes": [{"symbol": s, "bid": q.bid, "ask": q.ask, "last": q.last, "mid": q.mid, "source": q.source}
+        return {"quotes": [{"symbol": s, "bid": q.bid, "ask": q.ask, "bid_size": q.bid_size, "ask_size": q.ask_size,
+                            "last": q.last, "mid": q.mid,
+                            "bid_ask": "available" if q.has_bid_ask else "unavailable",
+                            "ts": datetime.fromtimestamp(q.ts, UTC).isoformat(timespec="seconds") if q.ts else None,
+                            "source": q.source}
                            for s, q in qs.items()],
                 "missing": [s for s in parsed if s not in qs]}
+
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+    @_tool_errors
+    async def market_clock(symbol: str | None = None) -> dict:
+        """Is the market open now, and when does it next open and close (ET)? For a stock,
+        ETF or option: the NYSE session, with `early_close` true on 13:00 ET half days. For a
+        future (/ES, /CLF27): the CME Globex session. Returns now_et, is_open, session_date
+        (the session an order placed now belongs to), next_open and next_close; both markets
+        when no symbol is given."""
+        if symbol:
+            return clock.market_clock(futures=ins.parse(symbol).is_future)
+        return {"equities": clock.market_clock(False), "futures": clock.market_clock(True)}
 
     @mcp.tool(annotations=RO)
     @_tool_errors
@@ -244,7 +266,7 @@ def build_mcp(broker: Broker, provider: Provider, store: BacktestStore, *, app_u
                             account: str | None = None,
                             order_type: Literal["market", "limit", "stop", "stop_limit"] = "market",
                             limit_price: float | None = None, stop_price: float | None = None,
-                            tif: Literal["day", "gtc"] = "day") -> dict:
+                            tif: Literal["day", "gtc", "opg", "cls"] = "day") -> dict:
         """Estimate an order without placing it: current bid/ask per leg, net price,
         commission, cash change and the margin requirement / excess liquidity before and
         after. `accepted` says whether place_order would accept it now.
@@ -253,7 +275,12 @@ def build_mcp(broker: Broker, provider: Provider, store: BacktestStore, *, app_u
         order_type: market | limit | stop | stop_limit (multi-leg: market or limit).
         limit_price: single leg = price per share/contract; multi-leg = NET price per spread
         unit (legs divided by their common quantity): positive = you pay a debit, negative =
-        you receive a credit. tif: day (expires at the close) or gtc."""
+        you receive a credit. tif: day (expires at the close), gtc, opg (market-on-open: fills
+        at the official open of the next session, from the daily bar) or cls (market-on-close:
+        fills at the official close of today's session, or of the next one once today's has
+        passed; refused in the last 10 minutes before the close). opg/cls: stocks and ETFs,
+        market orders only. Other fills take the ask (buy) / bid (sell) when the quote has
+        them, else the last price +/- 2 bps; `price_source` says which."""
         u = _user()
         return await run(broker.preview, u, broker.resolve_account(u, account),
                          _spec(legs, order_type, limit_price, stop_price, tif))
@@ -264,7 +291,7 @@ def build_mcp(broker: Broker, provider: Provider, store: BacktestStore, *, app_u
                           account: str | None = None,
                           order_type: Literal["market", "limit", "stop", "stop_limit"] = "market",
                           limit_price: float | None = None, stop_price: float | None = None,
-                          tif: Literal["day", "gtc"] = "day", note: str | None = None) -> dict:
+                          tif: Literal["day", "gtc", "opg", "cls"] = "day", note: str | None = None) -> dict:
         """Place a paper order. Fills immediately if marketable and the market is open,
         else rests (status open) until it can fill, expires (day) or is cancelled. Fills
         are all-or-none at the bid/ask. Rejected orders explain why (buying power, cash
@@ -274,7 +301,12 @@ def build_mcp(broker: Broker, provider: Provider, store: BacktestStore, *, app_u
         order_type: market | limit | stop | stop_limit (multi-leg: market or limit).
         limit_price: single leg = price per share/contract; multi-leg = NET price per spread
         unit (legs divided by their common quantity): positive = you pay a debit, negative =
-        you receive a credit. tif: day (expires at the close) or gtc."""
+        you receive a credit. tif: day (expires at the close), gtc, opg (market-on-open: fills
+        at the official open of the next session, from the daily bar) or cls (market-on-close:
+        fills at the official close of today's session, or of the next one once today's has
+        passed; refused in the last 10 minutes before the close). opg/cls: stocks and ETFs,
+        market orders only. Other fills take the ask (buy) / bid (sell) when the quote has
+        them, else the last price +/- 2 bps; `price_source` says which."""
         u = _user()
         return await run(broker.place, u, broker.resolve_account(u, account),
                          _spec(legs, order_type, limit_price, stop_price, tif), "mcp", note)
