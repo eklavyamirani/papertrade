@@ -1,7 +1,10 @@
 """Market data providers.
 
 - ``YahooProvider``: free, unofficial Yahoo Finance data via yfinance. Quotes are
-  delayed (about 15 minutes for US equities), option chains carry bid/ask during
+  delayed (about 15 minutes for US equities). Stock, ETF and futures quotes (bid, ask,
+  sizes, last, quote time) come from Yahoo's batch quote endpoint (``/v7/finance/quote``,
+  the one ``Ticker.info`` uses); if it fails, from ``fast_info`` (last price only, bid/ask
+  None). Option chains carry bid/ask during
   market hours (zero outside them, so fills fall back to the last price), and futures
   are quoted from Yahoo's continuous front-month series (``ES=F``): every listed month
   of a root is priced from the front month. Good for learning; not for real money.
@@ -17,7 +20,7 @@ import math
 import threading
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 
 import numpy as np
@@ -108,6 +111,15 @@ class Provider(ABC):
         return rows
 
 
+def _num(x) -> float | None:
+    """A finite positive number, else None (Yahoo sends 0 for "no bid/ask")."""
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and v > 0 else None
+
+
 def _quote_symbol(inst: Instrument) -> str:
     if inst.is_future:
         return inst.future_spec.yahoo  # type: ignore[union-attr]
@@ -146,25 +158,88 @@ class YahooProvider(Provider):
         self._chains = _TTLCache(chain_ttl, 256)
         self._exps = _TTLCache(3600, 512)
         self._bars = _TTLCache(6 * 3600, 256)
+        self._recent_bars = _TTLCache(60, 256)  # ranges that reach today: today's bar is still forming
+        self._batch_down_until = 0.0  # after a failed batch request, use fast_info for a minute
 
     def quote(self, symbol: str) -> Quote:
-        inst = ins.parse(symbol)
-        if inst.is_option:
-            return self._option_quote(inst)
-        key = _quote_symbol(inst)
-        hit = self._quotes.get(key)
-        if hit:
-            return Quote(inst.symbol, hit.bid, hit.ask, hit.last, hit.ts, hit.source)
-        fi = self._yf.Ticker(key).fast_info
-        try:
-            last = float(fi["lastPrice"])
-        except (KeyError, TypeError, ValueError) as e:
-            raise MarketDataError(f"no price for {symbol}") from e
-        if not math.isfinite(last) or last <= 0:
+        q = self.quotes([symbol]).get(ins.parse(symbol).symbol)
+        if q is None:
             raise MarketDataError(f"no price for {symbol}")
-        q = Quote(inst.symbol, None, None, last, time.time(), "yahoo (delayed)")
-        self._quotes.put(key, q)
         return q
+
+    def quotes(self, symbols: list[str]) -> dict[str, Quote]:
+        """Options come from their chain; everything else from one batch request (the only
+        path that writes the stock/futures quote cache, so results never depend on whether a
+        chain was fetched first)."""
+        out: dict[str, Quote] = {}
+        wanted: dict[str, list[str]] = {}  # yahoo symbol -> our symbols
+        for s in symbols:
+            try:
+                inst = ins.parse(s)
+                if inst.is_option:
+                    out[inst.symbol] = self._option_quote(inst)
+                    continue
+            except Exception as e:  # noqa: BLE001 - one bad symbol must not block the rest
+                log.warning("quote %s failed: %s", s, e)
+                continue
+            key = _quote_symbol(inst)
+            hit = self._quotes.get(key)
+            if hit:
+                out[inst.symbol] = replace(hit, symbol=inst.symbol)
+            else:
+                wanted.setdefault(key, []).append(inst.symbol)
+        keys = list(wanted)
+        rows: dict[str, dict] = {}
+        for i in range(0, len(keys), 50) if time.time() >= self._batch_down_until else ():
+            try:
+                rows.update(self._fetch_quotes(keys[i:i + 50]))
+            except Exception as e:  # noqa: BLE001 - fall back to fast_info below
+                log.warning("batch quote %s failed (fast_info for 60 s): %s", ",".join(keys[i:i + 50]), e)
+                self._batch_down_until = time.time() + 60
+                break
+        for key, ours in wanted.items():
+            q = self._from_row(key, rows.get(key)) or self._from_fast_info(key)
+            if q is None:
+                log.warning("quote %s failed: no price", key)
+                continue
+            self._quotes.put(key, q)
+            for sym in ours:
+                out[sym] = replace(q, symbol=sym)
+        return out
+
+    def _fetch_quotes(self, keys: list[str]) -> dict[str, dict]:
+        """Yahoo's batch quote endpoint, through yfinance's session (cookie and crumb)."""
+        from yfinance.const import _QUERY1_URL_
+        from yfinance.data import YfData
+
+        data = YfData().get_raw_json(f"{_QUERY1_URL_}/v7/finance/quote",
+                                     params={"symbols": ",".join(keys), "formatted": "false"})
+        result = ((data or {}).get("quoteResponse") or {}).get("result") or []
+        return {r["symbol"]: r for r in result if r.get("symbol")}
+
+    @staticmethod
+    def _from_row(key: str, r: dict | None) -> Quote | None:
+        if not r:
+            return None
+        last = _num(r.get("regularMarketPrice"))
+        if last is None:
+            return None
+        bid, ask = _num(r.get("bid")), _num(r.get("ask"))
+        if bid is None or ask is None or ask < bid:
+            bid = ask = None
+        ts = _num(r.get("regularMarketTime")) or time.time()
+        return Quote(key, bid, ask, last, ts, "yahoo (delayed)",
+                     _num(r.get("bidSize")) if bid else None, _num(r.get("askSize")) if ask else None)
+
+    def _from_fast_info(self, key: str) -> Quote | None:
+        try:
+            last = _num(self._yf.Ticker(key).fast_info["lastPrice"])
+        except Exception as e:  # noqa: BLE001
+            log.warning("fast_info %s failed: %s", key, e)
+            return None
+        if last is None:
+            return None
+        return Quote(key, None, None, last, time.time(), "yahoo (delayed, last only)")
 
     def _option_quote(self, inst: Instrument) -> Quote:
         und_px, rows = self.chain(inst.underlying or "", inst.expiry)  # type: ignore[arg-type]
@@ -176,7 +251,8 @@ class YahooProvider(Provider):
     def bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
         inst = ins.parse(symbol)
         key = (_quote_symbol(inst), start, end)
-        hit = self._bars.get(key)
+        cache = self._recent_bars if end >= now_et().date() else self._bars
+        hit = cache.get(key)
         if hit is not None:
             return hit
         df = self._yf.Ticker(key[0]).history(start=start.isoformat(), end=(end + timedelta(days=1)).isoformat(),
@@ -186,7 +262,7 @@ class YahooProvider(Provider):
         df = df.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]]
         df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
         df = df[~df.index.duplicated(keep="last")].dropna(subset=["close"])
-        self._bars.put(key, df)
+        cache.put(key, df)
         return df
 
     def _ticker_for_options(self, underlying: str) -> str:
@@ -228,10 +304,7 @@ class YahooProvider(Provider):
                 rows.append(OptionRow(sym, und, expiry, k, right, f(rec.get("bid")) or None, f(rec.get("ask")) or None,
                                       f(rec.get("lastPrice")), int(f(rec.get("volume")) or 0),
                                       int(f(rec.get("openInterest")) or 0), f(rec.get("impliedVolatility"))))
-        if und_px:
-            und_px = float(und_px)
-            self._quotes.put(self._ticker_for_options(und),
-                             Quote(und, meta.get("bid") or None, meta.get("ask") or None, und_px, time.time(), "yahoo (delayed)"))
+        und_px = float(und_px) if und_px else None
         result = (und_px, self.with_greeks(und_px, rows))
         self._chains.put(key, result)
         return result
@@ -312,7 +385,8 @@ class SyntheticProvider(Provider):
             return Quote(inst.symbol, round(px * 0.98, 2), round(px * 1.02 + 0.01, 2), round(px, 2), time.time(), "synthetic")
         last = self._spot(inst)
         spread = max(0.01, round(last * 0.0002, 2))
-        return Quote(inst.symbol, round(last - spread / 2, 2), round(last + spread / 2, 2), last, time.time(), "synthetic")
+        bid = round(last - spread / 2, 2)
+        return Quote(inst.symbol, bid, round(bid + spread, 2), last, time.time(), "synthetic")  # ask > bid always
 
     def _vol(self, underlying: str) -> float:
         return 0.15 + (self._seed(underlying) % 30) / 100

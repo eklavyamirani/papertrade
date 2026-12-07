@@ -163,3 +163,47 @@ def test_order_validation():
     with pytest.raises(ValueError):
         OrderSpec([Leg("AAPL", Side.BUY, 1)], OrderType.LIMIT).validate()
     OrderSpec([Leg("AAPL", Side.BUY, 0.5)]).validate()  # fractional shares are fine
+
+
+# ---------------------------------------------------------- early closes (#4)
+@pytest.mark.parametrize("year,expected", [
+    # NYSE's published calendar (nyse.com/markets/hours-calendars) for 2026-2028
+    (2026, {date(2026, 11, 27), date(2026, 12, 24)}),  # July 4 on a Saturday: no July 2/3 half day
+    (2027, {date(2027, 11, 26)}),  # Dec 24, 2027 is the observed Christmas holiday
+    (2028, {date(2028, 7, 3), date(2028, 11, 24)}),  # July 4 on a Tuesday
+    (2025, {date(2025, 7, 3), date(2025, 11, 28), date(2025, 12, 24)}),
+    (2023, {date(2023, 7, 3), date(2023, 11, 24)}),  # Dec 24, 2023 is a Sunday
+    (2021, {date(2021, 11, 26)}),  # Dec 24, 2021 observed Christmas; July 4 a Sunday
+])
+def test_early_close_rules(year, expected):
+    from papertrade.clock import nyse_early_closes
+    assert set(nyse_early_closes(year)) == expected
+
+
+def test_early_close_session():
+    from papertrade.clock import equity_session_date, market_clock
+    assert not equity_session_open(datetime(2026, 12, 24, 14, 0, tzinfo=ET))
+    assert equity_session_open(datetime(2026, 12, 24, 12, 59, tzinfo=ET))
+    assert not equity_session_open(datetime(2026, 12, 24, 13, 0, tzinfo=ET))
+    assert equity_session_date(datetime(2026, 12, 24, 13, 30, tzinfo=ET)) == date(2026, 12, 28)
+    assert equity_session_date(datetime(2026, 12, 24, 12, 30, tzinfo=ET)) == date(2026, 12, 24)
+    m = market_clock(False, datetime(2026, 12, 24, 12, 0, tzinfo=ET))
+    assert m["is_open"] and m["early_close"]
+    assert m["next_close"] == "2026-12-24T13:00-05:00" and m["next_open"] == "2026-12-28T09:30-05:00"
+    m = market_clock(False, datetime(2026, 12, 5, 12, 0, tzinfo=ET))  # Saturday
+    assert not m["is_open"] and m["session_date"] == "2026-12-07"
+    assert m["next_open"] == "2026-12-07T09:30-05:00" and m["next_close"] == "2026-12-07T16:00-05:00"
+    f = market_clock(True, datetime(2026, 12, 5, 12, 0, tzinfo=ET))
+    assert not f["is_open"] and f["next_open"] == "2026-12-06T18:00-05:00" and f["next_close"] == "2026-12-07T17:00-05:00"
+    f = market_clock(True, datetime(2026, 12, 3, 10, 0, tzinfo=ET))
+    assert f["is_open"] and f["next_close"] == "2026-12-03T17:00-05:00" and f["next_open"] == "2026-12-03T18:00-05:00"
+
+
+def test_auction_tifs_validate():
+    assert OrderSpec([Leg("SPY", Side.SELL, 10)], tif="opg").validate()
+    with pytest.raises(ValueError, match="market"):
+        OrderSpec([Leg("SPY", Side.SELL, 10)], OrderType.LIMIT, limit_price=1, tif="cls").validate()
+    with pytest.raises(ValueError, match="stocks and ETFs"):
+        OrderSpec([Leg("/ESH27", Side.BUY, 1)], tif="opg").validate()
+    with pytest.raises(ValueError, match="tif"):
+        OrderSpec([Leg("SPY", Side.BUY, 1)], tif="ioc").validate()

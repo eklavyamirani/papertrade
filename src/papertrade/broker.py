@@ -14,12 +14,17 @@ from sqlalchemy.orm import Session, sessionmaker
 from . import clock
 from . import db
 from . import instruments as ins
-from .core import (AccountKind, Book, Commissions, Event, Leg, OrderSpec, OrderType, Position, Quote, Side,
-                   plan_fill, required_quote_symbols)
+from .core import (AUCTION_TIFS, AccountKind, Book, Commissions, Event, FillPlan, Leg, OrderSpec, OrderType, Position,
+                   Quote, Side, plan_fill, required_quote_symbols)
 from .instruments import AssetClass
 from .marketdata import Provider
 
 log = logging.getLogger(__name__)
+
+MOC_CUTOFF = timedelta(minutes=10)  # NYSE/Nasdaq accept market-on-close orders until 10 minutes before the close
+OPEN_QUOTE_FALLBACK = timedelta(minutes=1)  # opg: no daily bar by 09:31 -> the current quote's last price
+CLOSE_BAR_DELAY = timedelta(minutes=5)  # cls: give the closing print time to reach the (delayed) feed
+CLOSE_QUOTE_FALLBACK = timedelta(minutes=10)  # cls: still no bar -> the last quote
 
 
 class BrokerError(ValueError):
@@ -191,6 +196,8 @@ class Broker:
                 "warnings": req.violations, "positions": positions, "open_orders": open_orders,
                 "market": {"equities_open": clock.equity_session_open(self.now()),
                            "futures_open": clock.futures_session_open(self.now()),
+                           "equities_close": clock.equity_close_at(clock.equity_session_date(self.now()))
+                           .isoformat(timespec="minutes"),
                            "data": f"{self.provider.name} (delayed quotes)" if self.provider.name == "yahoo" else self.provider.name}}
 
     # -------------------------------------------------------------- orders
@@ -199,16 +206,27 @@ class Broker:
             return clock.futures_session_open(at)
         return clock.equity_session_open(at)
 
-    def _session_date_for(self, insts: list[ins.Instrument], at: datetime) -> date:
+    def _session_date_for(self, insts: list[ins.Instrument], at: datetime, tif: str = "day") -> date:
         at = at.astimezone(clock.ET)
         if any(i.is_future for i in insts):
-            # the futures trading day rolls at 18:00 ET
-            d = at.date() + (timedelta(days=1) if at.time() >= time(18, 0) else timedelta(0))
-            return d if clock.is_trading_day(d) else clock.next_trading_day(d)
+            return clock.futures_session_date(at)  # the futures trading day rolls at 18:00 ET
         d = at.date()
-        if clock.is_trading_day(d) and at.time() < clock.EQUITY_CLOSE:
-            return d
-        return clock.next_trading_day(d)
+        if tif == "opg":  # the next opening auction
+            return d if clock.is_trading_day(d) and at < clock.equity_open_at(d) else clock.next_trading_day(d)
+        if tif == "cls" and clock.is_trading_day(d):
+            close = clock.equity_close_at(d)
+            if close - MOC_CUTOFF <= at < close:
+                raise BrokerError(f"too late for today's closing auction: market-on-close orders are accepted until "
+                                  f"{(close - MOC_CUTOFF):%H:%M} ET")
+        return clock.equity_session_date(at)
+
+    def _fill_source_note(self, spec: OrderSpec, insts: list[ins.Instrument], at: datetime) -> str:
+        if spec.tif in AUCTION_TIFS:
+            sd = self._session_date_for(insts, at, spec.tif)
+            return (f"{AUCTION_TIFS[spec.tif]}: the official {AUCTION_TIFS[spec.tif]} of {sd} from the daily bar "
+                    f"(the last quote if no bar yet); the price shown is today's quote, an estimate")
+        return ("bid_ask: buys fill at the ask, sells at the bid when the quote has them; "
+                "otherwise last: the last price +/- 2 bps")
 
     def _check_instruments(self, insts: list[ins.Instrument], at: datetime) -> None:
         today = at.astimezone(clock.ET).date()
@@ -229,7 +247,11 @@ class Broker:
             book = self._load_book(s, a)
         symbols = required_quote_symbols(list(book.positions) + [l.symbol for l in spec.legs])
         prices = self.prices(symbols)
-        return self._evaluate(book, spec, insts, prices)
+        ev = self._evaluate(book, spec, insts, prices)
+        ev["fill_price_source"] = self._fill_source_note(spec, insts, now)
+        if spec.tif in AUCTION_TIFS:
+            ev["session_date"] = self._session_date_for(insts, now, spec.tif).isoformat()
+        return ev
 
     def _evaluate(self, book: Book, spec: OrderSpec, insts: list[ins.Instrument], prices: Prices) -> dict:
         missing = [l.symbol for l in spec.legs if l.symbol not in prices.quotes]
@@ -262,7 +284,8 @@ class Broker:
         return {
             "legs": [{"symbol": l.symbol, "description": i.describe(), "side": l.side.value, "quantity": l.quantity,
                       "bid": prices.quotes[l.symbol].bid, "ask": prices.quotes[l.symbol].ask,
-                      "last": prices.quotes[l.symbol].last, "natural_price": _r(natural[l.symbol], 4)}
+                      "last": prices.quotes[l.symbol].last, "natural_price": _r(natural[l.symbol], 4),
+                      "price_source": prices.quotes[l.symbol].natural_source(l.side)}
                      for l, i in zip(spec.legs, insts)],
             "net_price_per_unit": _r(net, 4), "units": unit,
             "estimated_cash_change": _r(cash_change - commission), "commission": _r(commission),
@@ -280,6 +303,7 @@ class Broker:
             raise BrokerError(str(e)) from e
         now = self.now()
         self._check_instruments(insts, now)
+        session_date = self._session_date_for(insts, now, spec.tif)
         with self.sessions.begin() as s:
             a = self._owned(s, owner, account_id, lock=True)
             book = self._load_book(s, a)
@@ -288,7 +312,7 @@ class Broker:
             o = db.Order(account_id=a.id, order_type=spec.order_type.value, tif=spec.tif,
                          legs=[{"symbol": l.symbol, "side": l.side.value, "quantity": l.quantity} for l in spec.legs],
                          limit_price=spec.limit_price, stop_price=spec.stop_price,
-                         session_date=self._session_date_for(insts, now), source=source, note=note,
+                         session_date=session_date, source=source, note=note,
                          status="open")
             if not ev["accepted"]:
                 o.status, o.reason = "rejected", ev["reason"]
@@ -297,6 +321,12 @@ class Broker:
                 return {**self._order_row(o), "preview": ev}
             s.add(o)
             s.flush()
+            ev["fill_price_source"] = self._fill_source_note(spec, insts, now)
+            if spec.tif in AUCTION_TIFS:
+                row = self._order_row(o)
+                row["message"] = (f"rests until the official {AUCTION_TIFS[spec.tif]} of {session_date} "
+                                  f"({'09:30' if spec.tif == 'opg' else f'{clock.equity_close(session_date):%H:%M}'} ET)")
+                return {**row, "preview": ev}
             if self._session_open_for(insts, now):
                 self._try_fill(s, a, book, o, prices, now)
             row = self._order_row(o)
@@ -347,7 +377,8 @@ class Broker:
                 "stop_triggered": o.stop_triggered,
                 "created_at": o.created_at.isoformat() if o.created_at else None,
                 "filled_at": o.filled_at.isoformat() if o.filled_at else None,
-                "fill_prices": o.fill_prices, "net_price": o.net_price, "commission": o.commission,
+                "fill_prices": o.fill_prices, "net_price": o.net_price, "price_source": o.price_source,
+                "commission": o.commission,
                 "reason": o.reason, "note": o.note, "source": o.source,
                 "session_date": o.session_date.isoformat() if o.session_date else None}
 
@@ -356,12 +387,20 @@ class Broker:
         return OrderSpec([Leg(l["symbol"], Side(l["side"]), float(l["quantity"])) for l in o.legs],
                          OrderType(o.order_type), o.limit_price, o.stop_price, o.tif)
 
-    def _try_fill(self, s: Session, a: db.Account, book: Book, o: db.Order, prices: Prices, now: datetime) -> bool:
+    def _try_fill(self, s: Session, a: db.Account, book: Book, o: db.Order, prices: Prices, now: datetime,
+                  auction: tuple[dict[str, float], str] | None = None) -> bool:
+        """Fill ``o`` against the quotes, or at ``auction`` = (price per leg, source) for opg/cls."""
         spec = self._spec(o)
-        plan, triggered = plan_fill(spec, prices.quotes, o.stop_triggered)
-        o.stop_triggered = triggered
-        if plan is None:
-            return False
+        if auction is not None:
+            leg_px, source = auction
+            plan = FillPlan(leg_px, sum(l.side.sign * leg_px[l.symbol] * (l.quantity / spec.unit()) for l in spec.legs))
+        else:
+            plan, triggered = plan_fill(spec, prices.quotes, o.stop_triggered)
+            o.stop_triggered = triggered
+            if plan is None:
+                return False
+            sources = {prices.quotes[l.symbol].natural_source(l.side) for l in spec.legs}
+            source = "last" if sources == {"last"} else "bid_ask" if "last" not in sources else "mixed"
         insts = [l.instrument() for l in spec.legs]
         last = prices.last()
         before, req_before = book.excess(last)
@@ -384,19 +423,60 @@ class Broker:
         o.status, o.filled_at = "filled", now
         o.fill_prices = {k: round(v, 4) for k, v in plan.prices.items()}
         o.net_price, o.commission = round(plan.net_unit, 4), round(commission, 2)
+        o.price_source = source
         return True
+
+    def _auction_due(self, o: db.Order, now: datetime) -> bool:
+        if o.tif == "opg":
+            return now >= clock.equity_open_at(o.session_date)
+        return now >= clock.equity_close_at(o.session_date) + CLOSE_BAR_DELAY
+
+    def _auction_prices(self, o: db.Order, now: datetime) -> tuple[dict[str, float], str] | None:
+        """The official open (opg) or close (cls) of the order's session from the daily bar;
+        once the bar is overdue, the quote's last price (source "last"). None = not yet."""
+        sd, field = o.session_date, AUCTION_TIFS[o.tif]
+        start = clock.equity_open_at(sd) if o.tif == "opg" else clock.equity_close_at(sd)
+        fallback_at = start + (OPEN_QUOTE_FALLBACK if o.tif == "opg" else CLOSE_QUOTE_FALLBACK)
+        out: dict[str, float] = {}
+        source = field
+        for leg in o.legs:
+            sym, px = leg["symbol"], None
+            try:
+                df = self.provider.bars(sym, sd, sd)
+                ts = datetime(sd.year, sd.month, sd.day)
+                if ts in df.index:
+                    px = float(df.loc[ts, field])
+            except Exception as e:  # noqa: BLE001 - no bar yet: maybe the quote below
+                log.info("no %s bar for %s on %s yet: %s", field, sym, sd, e)
+            if px is None or px <= 0:
+                if now < fallback_at:
+                    return None
+                q = self.provider.quotes([sym]).get(sym)
+                if q is None or q.last is None:
+                    return None
+                px, source = q.last, "last"
+            out[sym] = px
+        return out, source
 
     # -------------------------------------------------------- engine loop
     def process_open_orders(self) -> int:
         """Try to fill every open order whose market is open. Returns fills."""
         now = self.now()
+        auctions: dict[str, tuple[dict[str, float], str]] = {}
         with self.sessions() as s:
             open_orders = s.scalars(select(db.Order).where(db.Order.status == "open")).all()
             by_account: dict[str, list[str]] = {}
             symbols: set[str] = set()
             for o in open_orders:
                 insts = [ins.parse(l["symbol"]) for l in o.legs]
-                if not self._session_open_for(insts, now):
+                if o.tif in AUCTION_TIFS:
+                    if not self._auction_due(o, now):
+                        continue
+                    px = self._auction_prices(o, now)  # network: before any row lock
+                    if px is None:
+                        continue
+                    auctions[o.id] = px
+                elif not self._session_open_for(insts, now):
                     continue
                 by_account.setdefault(o.account_id, []).append(o.id)
                 symbols |= {l["symbol"] for l in o.legs}
@@ -416,15 +496,16 @@ class Broker:
                     o = s.get(db.Order, oid)
                     if o is None or o.status != "open":
                         continue
-                    if self._try_fill(s, a, book, o, prices, now):
+                    if self._try_fill(s, a, book, o, prices, now, auctions.get(oid)):
                         fills += 1
         return fills
 
     def end_of_day(self, day: date | None = None) -> dict:
         """Run the daily jobs that are due. Safe to call repeatedly (each job runs once a day).
 
-        - after 16:15 ET: expire day orders for stocks/options, exercise/assign/expire
-          options expiring today, snapshot equity, flag margin calls
+        - 15 minutes after the NYSE close (16:15 ET, 13:15 on early-close days): expire day
+          and unfilled opg/cls orders for stocks/options, exercise/assign/expire options
+          expiring today, snapshot equity, flag margin calls
         - after 17:15 ET: settle futures (variation margin), expire futures day orders,
           cash-settle expiring futures
         """
@@ -433,7 +514,7 @@ class Broker:
         if not clock.is_trading_day(day):
             return {}
         done: dict[str, str] = {}
-        if now.date() > day or now.time() >= time(16, 15):
+        if now.date() > day or now >= clock.equity_close_at(day) + timedelta(minutes=15):
             done["equities"] = self._once("equities", day, lambda: self._eod_equities(day))
         if now.date() > day or now.time() >= time(17, 15):
             done["futures"] = self._once("futures", day, lambda: self._eod_futures(day))
@@ -453,11 +534,13 @@ class Broker:
     def _eod_equities(self, day: date) -> str:
         expired_orders = 0
         with self.sessions.begin() as s:
-            for o in s.scalars(select(db.Order).where(db.Order.status == "open", db.Order.tif == "day",
+            for o in s.scalars(select(db.Order).where(db.Order.status == "open",
+                                                      db.Order.tif.in_(["day", *AUCTION_TIFS]),
                                                       db.Order.session_date <= day)).all():
                 if any(ins.parse(l["symbol"]).is_future for l in o.legs):
                     continue
-                o.status, o.reason = "expired", f"day order not filled by the close of {day}"
+                o.status, o.reason = "expired", (f"day order not filled by the close of {day}" if o.tif == "day" else
+                                                 f"no {AUCTION_TIFS[o.tif]} price for {o.session_date}")
                 expired_orders += 1
         exercised = 0
         with self.sessions() as s:

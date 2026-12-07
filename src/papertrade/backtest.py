@@ -18,6 +18,10 @@ Treat option backtests as a model, not a replay of the market.
 
 Futures: use continuous symbols (``/ES1``): one series, no rolls, no roll cost.
 Stocks: prices are split- and dividend-adjusted (dividends reinvested in the price).
+
+Strategies that trade at the close (``close_to_open``) cannot run in this engine, whose
+market orders fill at the next open: they compute their daily returns from the bars
+directly (``vector_strategy``) and return the same ``Result``.
 """
 
 from __future__ import annotations
@@ -175,6 +179,7 @@ class StrategySpec:
     min_symbols: int = 1
     max_symbols: int = 20
     notes: str = ""
+    vectorized: bool = False  # fn(provider, symbols, start, end, initial_cash, **params) -> Result
 
     def schema(self) -> dict:
         return {"name": self.name, "description": self.description, "params": self.params,
@@ -194,6 +199,17 @@ def strategy(name: str, description: str, min_symbols: int = 1, max_symbols: int
     return wrap
 
 
+def vector_strategy(name: str, description: str, min_symbols: int = 1, max_symbols: int = 20, notes: str = ""):
+    """Register ``fn(provider, symbols, start, end, initial_cash, **params) -> Result``: a
+    strategy computed from the bars directly instead of through the event engine."""
+    def wrap(fn):
+        sig = inspect.signature(fn)
+        defaults = {k: v.default for k, v in list(sig.parameters.items())[5:]}
+        STRATEGIES[name] = StrategySpec(name, description, fn, defaults, min_symbols, max_symbols, notes, True)
+        return fn
+    return wrap
+
+
 # --------------------------------------------------------------- engine
 @dataclass
 class Result:
@@ -203,6 +219,7 @@ class Result:
     trades: list[Trade]
     logs: list[str]
     rejected: list[str] = field(default_factory=list)
+    extra: dict[str, pd.Series] = field(default_factory=dict)  # more comparison curves, same index
 
     def curve(self, points: int = 300) -> list[dict]:
         eq = self.equity
@@ -216,6 +233,8 @@ class Result:
             row = {"day": eq.index[i].date().isoformat(), "equity": round(float(eq.iloc[i]), 2)}
             if bench is not None:
                 row["benchmark"] = round(float(bench.iloc[i]), 2)
+            for k, series in self.extra.items():
+                row[k] = round(float(series.iloc[i]), 2)
             out.append(row)
         return out
 
@@ -609,6 +628,95 @@ def futures_trend(ctx: Context, fast: int = 20, slow: int = 100, contracts: int 
         ctx.order_target_qty(s, target, tag="trend up" if up else "trend down")
 
 
+_WEEKDAYS = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4}
+
+
+@vector_strategy(
+    "close_to_open", "Overnight holding: buy every symbol (equal weight) at the regular-session close and sell at "
+    "the next regular-session open, every trading day; flat during the session.",
+    notes="Return per night = open[t+1] / close[t] - 1 - 2 x slippage_bps. weekdays = days whose close you buy "
+          "(e.g. 'mon,tue,wed,thu'); skip_after_down_close skips nights after a lower close. Also reports the "
+          "intraday-only (open -> close, same leverage and slippage) and buy-and-hold curves. Stocks and ETFs only: "
+          "Yahoo's futures daily bars are Globex sessions, whose open is about the previous close. Leverage has no "
+          "financing cost.")
+def close_to_open(provider: Provider, symbols: list[str], start: date, end: date, initial_cash: float,
+                  slippage_bps: float = 2.0, weekdays: str = "mon,tue,wed,thu,fri", skip_after_down_close: bool = False,
+                  leverage: float = 1.0) -> Result:
+    syms = [ins.parse(s).symbol for s in symbols]
+    for sym in syms:
+        inst = ins.parse(sym)
+        if inst.is_future or inst.is_option:
+            raise ValueError(f"{sym}: close_to_open takes stocks and ETFs; futures daily bars are Globex sessions "
+                             "(the open is about the previous close), so close-to-open on them is meaningless")
+    if not 0 < leverage <= 4:
+        raise ValueError("leverage must be above 0 and at most 4")
+    if not 0 <= slippage_bps <= 100:
+        raise ValueError("slippage_bps must be between 0 and 100")
+    try:
+        days_in = {_WEEKDAYS[w.strip().lower()[:3]] for w in str(weekdays).split(",") if w.strip()}
+    except KeyError as e:
+        raise ValueError(f"weekdays: comma separated mon,tue,wed,thu,fri (got {weekdays!r})") from e
+    if not days_in:
+        raise ValueError("weekdays: at least one day")
+    if (end - start).days > 365 * 30:
+        raise ValueError("at most 30 years")
+    bars = {s: provider.bars(s, start - timedelta(days=10), end) for s in syms}
+    idx = None
+    for df in bars.values():
+        idx = df.index if idx is None else idx.intersection(df.index)
+    opens = pd.DataFrame({s: bars[s]["open"].reindex(idx) for s in syms})
+    closes = pd.DataFrame({s: bars[s]["close"].reindex(idx) for s in syms})
+    in_range = (idx >= pd.Timestamp(start)) & (idx <= pd.Timestamp(end))
+    if in_range.sum() < 2:
+        raise ValueError("not enough overlapping trading days for these symbols in that range")
+    slip = slippage_bps / 10_000
+    prev_close = closes.shift(1)
+    night = opens / prev_close - 1 - 2 * slip  # held from yesterday's close to today's open
+    entry_day = pd.Series(idx, index=idx).shift(1)  # the night's entry (close) day
+    ok_day = entry_day.map(lambda d: pd.notna(d) and d.weekday() in days_in).astype(bool)
+    entered = pd.DataFrame({s: ok_day for s in syms}, index=idx)
+    if skip_after_down_close:
+        entered &= ~(prev_close < closes.shift(2)).astype(bool)
+    entered &= prev_close.notna() & opens.notna()
+    first = idx[in_range][0]
+    entered.loc[idx <= first] = False  # the run starts at the first day's close
+    night_r = (night.where(entered, 0.0)).mean(axis=1) * leverage
+    intraday_r = (closes / opens - 1 - 2 * slip).mean(axis=1) * leverage
+    hold_r = (closes / prev_close - 1).mean(axis=1)
+    days = idx[in_range]
+    first_mask = days == first
+
+    def curve(r: pd.Series) -> pd.Series:
+        r = r.reindex(days).fillna(0.0)
+        r[first_mask] = 0.0
+        return (1 + r).cumprod() * initial_cash
+
+    eq, intraday, hold = curve(night_r), curve(intraday_r), curve(hold_r)
+    trades: list[Trade] = []
+    alloc = eq.shift(1) * leverage / len(syms)
+    for i, ts in enumerate(days[1:], start=1):
+        prev = days[i - 1]
+        for s in syms:
+            if not entered.at[ts, s]:
+                continue
+            c, o = float(closes.at[prev, s]), float(opens.at[ts, s])
+            qty = float(alloc.iloc[i]) / c
+            trades.append(Trade(prev.date(), s, round(qty, 4), c, 0.0, 0.0, "trade", "buy at close"))
+            trades.append(Trade(ts.date(), s, -round(qty, 4), o, 0.0, float(alloc.iloc[i]) * float(night.at[ts, s]),
+                                "trade", f"sell at open (net of {2 * slippage_bps:g} bps slippage)"))
+    metrics = compute_metrics(eq, hold, trades, initial_cash)
+    metrics["benchmark_symbol"] = f"buy and hold {','.join(syms)}"
+    metrics["rejected_orders"] = 0
+    metrics["nights_held"] = len(trades) // 2
+    comparison = {}
+    for name, series in (("intraday", intraday), ("buy_and_hold", hold)):
+        m = compute_metrics(series, None, [], initial_cash)
+        comparison[name] = {k: m[k] for k in ("total_return_pct", "cagr_pct", "volatility_pct", "sharpe",
+                                              "max_drawdown_pct")}
+    metrics["comparison"] = comparison
+    return Result(metrics, eq, hold, trades, [], [], {"intraday": intraday})
+
+
 def _coerce(default: Any, value: Any) -> Any:
     """Cast a parameter to the type of its default (MCP and forms send strings/floats)."""
     if isinstance(default, bool):
@@ -634,6 +742,8 @@ def run_strategy(provider: Provider, name: str, symbols: list[str], start: date,
         raise ValueError(f"unknown params for {name}: {', '.join(sorted(unknown))}; "
                          f"allowed: {', '.join(spec.params)}")
     merged = {**spec.params, **{k: _coerce(spec.params[k], v) for k, v in params.items()}}
+    if spec.vectorized:
+        return spec.fn(provider, symbols, start, end, initial_cash, **merged)
     bt = Backtest(provider, symbols, start, end, initial_cash, AccountKind(account), **engine_kw)
     return bt.run(spec.fn, merged)
 

@@ -67,3 +67,43 @@ def test_validation_and_sweep():
     rows = sweep(P, "sma_crossover", ["SPY"], START, END, {"fast": [20, 50], "slow": [100, 200]})
     assert len(rows) == 4 and set(rows[0]["params"]) == {"fast", "slow"}
     assert {s.name for s in STRATEGIES.values()} >= {"buy_and_hold", "wheel", "futures_trend"}
+
+
+# ------------------------------------------------------------ close_to_open (#2)
+def test_close_to_open_matches_overnight_return():
+    r = run_strategy(P, "close_to_open", ["QQQ"], date(2016, 5, 2), END, {"slippage_bps": 0})
+    bars = P.bars("QQQ", date(2016, 4, 1), END)
+    eq = r.equity
+    day = eq.index[100]
+    prev = eq.index[99]
+    assert eq[day] / eq[prev] - 1 == pytest.approx(bars.loc[day, "open"] / bars.loc[prev, "close"] - 1, rel=1e-9)
+    slipped = run_strategy(P, "close_to_open", ["QQQ"], date(2016, 5, 2), END, {"slippage_bps": 2})
+    assert slipped.equity[day] / slipped.equity[prev] - 1 == pytest.approx(
+        bars.loc[day, "open"] / bars.loc[prev, "close"] - 1 - 4e-4, rel=1e-9)
+    assert eq.iloc[0] == 100_000
+    m = r.metrics
+    assert m["nights_held"] == len(eq) - 1
+    assert set(m["comparison"]) == {"intraday", "buy_and_hold"}
+    assert m["benchmark_symbol"] == "buy and hold QQQ"
+    assert {"equity", "benchmark", "intraday"} <= set(r.curve(10)[0])
+
+
+def test_close_to_open_filters_and_validation():
+    base = run_strategy(P, "close_to_open", ["SPY", "QQQ"], START, END)
+    no_fri = run_strategy(P, "close_to_open", ["SPY", "QQQ"], START, END, {"weekdays": "mon,tue,wed,thu"})
+    assert no_fri.metrics["nights_held"] < base.metrics["nights_held"]
+    assert all(t.day.weekday() != 4 for t in no_fri.trades if t.tag == "buy at close")
+    up_only = run_strategy(P, "close_to_open", ["SPY"], START, END, {"skip_after_down_close": True})
+    assert 0 < up_only.metrics["nights_held"] < run_strategy(P, "close_to_open", ["SPY"], START, END).metrics["nights_held"]
+    lev = run_strategy(P, "close_to_open", ["SPY"], START, END, {"leverage": 2, "slippage_bps": 0})
+    one = run_strategy(P, "close_to_open", ["SPY"], START, END, {"slippage_bps": 0})
+    d = one.equity.index[5]
+    p = one.equity.index[4]
+    assert lev.equity[d] / lev.equity[p] - 1 == pytest.approx(2 * (one.equity[d] / one.equity[p] - 1))
+    with pytest.raises(ValueError, match="Globex"):
+        run_strategy(P, "close_to_open", ["/NQ1"], START, END)
+    with pytest.raises(ValueError, match="weekdays"):
+        run_strategy(P, "close_to_open", ["SPY"], START, END, {"weekdays": "funday"})
+    assert "close_to_open" in STRATEGIES and STRATEGIES["close_to_open"].schema()["params"]["leverage"] == 1.0
+    rows = sweep(P, "close_to_open", ["SPY"], START, END, {"slippage_bps": [0, 2]})
+    assert len(rows) == 2

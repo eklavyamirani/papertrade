@@ -368,13 +368,17 @@ class Leg:
         return self.side.sign * self.quantity
 
 
+TIFS = ("day", "gtc", "opg", "cls")
+AUCTION_TIFS = {"opg": "open", "cls": "close"}  # tif -> the official price it fills at
+
+
 @dataclass
 class OrderSpec:
     legs: list[Leg]
     order_type: OrderType = OrderType.MARKET
     limit_price: float | None = None  # single leg: price; multi-leg: net per spread unit, debit > 0, credit < 0
     stop_price: float | None = None
-    tif: str = "day"  # day | gtc
+    tif: str = "day"  # day | gtc | opg (market-on-open) | cls (market-on-close)
 
     def validate(self) -> list[Instrument]:
         if not self.legs:
@@ -400,8 +404,14 @@ class OrderSpec:
             raise ValueError("limit_price is required")
         if self.order_type in (OrderType.STOP, OrderType.STOP_LIMIT) and self.stop_price is None:
             raise ValueError("stop_price is required")
-        if self.tif not in ("day", "gtc"):
-            raise ValueError("tif is day or gtc")
+        if self.tif not in TIFS:
+            raise ValueError("tif is day, gtc, opg (market-on-open) or cls (market-on-close)")
+        if self.tif in AUCTION_TIFS:
+            if self.order_type is not OrderType.MARKET:
+                raise ValueError(f"tif={self.tif} is a market-on-{AUCTION_TIFS[self.tif]} order: use order_type market")
+            if any(i.asset_class is not AssetClass.EQUITY for i in insts):
+                raise ValueError(f"tif={self.tif} is for stocks and ETFs (the NYSE/Nasdaq "
+                                 f"{'opening' if self.tif == 'opg' else 'closing'} auction)")
         return insts
 
     def unit(self) -> float:
@@ -418,8 +428,14 @@ class Quote:
     bid: float | None
     ask: float | None
     last: float | None
-    ts: float = 0.0
+    ts: float = 0.0  # quote time (epoch seconds): the exchange time when the feed gives one
     source: str = ""
+    bid_size: float | None = None
+    ask_size: float | None = None
+
+    @property
+    def has_bid_ask(self) -> bool:
+        return bool(self.bid and self.ask and self.ask >= self.bid > 0)
 
     @property
     def mid(self) -> float | None:
@@ -437,6 +453,14 @@ class Quote:
             return None
         adj = self.last * slippage_bps / 10_000
         return self.last + adj if side is Side.BUY else max(self.last - adj, 0.0)
+
+    def natural_source(self, side: Side) -> str | None:
+        """Where ``natural`` takes its price from: ask, bid, or last (with slippage)."""
+        if side is Side.BUY and self.ask and self.ask > 0:
+            return "ask"
+        if side is Side.SELL and self.bid and self.bid > 0:
+            return "bid"
+        return "last" if self.last is not None else None
 
 
 @dataclass

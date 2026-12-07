@@ -118,3 +118,36 @@ def test_mcp_tools(client):
     bt = tool(client, "run_backtest", strategy="buy_and_hold", symbols=["SPY"], start="2020-01-02", end="2020-12-31")
     assert "error" not in bt, bt
     assert "metrics" in bt or "total_return_pct" in json.dumps(bt)
+
+
+def test_mcp_market_clock_quotes_and_auction_orders(client):
+    names = {t["name"] for t in mcp(client, "tools/list")["result"]["tools"]}
+    assert "market_clock" in names
+    both = tool(client, "market_clock")
+    assert set(both) == {"equities", "futures"}
+    assert {"now_et", "is_open", "session_date", "next_open", "next_close", "early_close"} <= set(both["equities"])
+    assert tool(client, "market_clock", symbol="/ES")["market"] == "futures"
+    assert tool(client, "market_clock", symbol="AAPL")["market"] == "equities"
+
+    q = tool(client, "get_quotes", symbols=["MSFT", "NVDA"])["quotes"]
+    for row in q:
+        assert row["bid"] < row["ask"] and row["bid_ask"] == "available" and row["ts"].endswith("+00:00")
+
+    acct = tool(client, "create_account", name="Auction", kind="margin", starting_cash=100000)
+    pv = tool(client, "preview_order", account=acct["id"], legs=[{"symbol": "QQQ", "side": "buy", "quantity": 1}],
+              tif="opg")
+    assert pv["fill_price_source"].startswith("open") and "session_date" in pv
+    o = tool(client, "place_order", account=acct["id"], legs=[{"symbol": "QQQ", "side": "buy", "quantity": 1}],
+             tif="opg")
+    assert o["status"] == "open" and o["tif"] == "opg" and "official open" in o["message"]
+    bad = tool(client, "place_order", account=acct["id"], legs=[{"symbol": "/ES", "side": "buy", "quantity": 1}],
+               tif="cls")
+    assert "stocks and ETFs" in bad["error"]
+
+    strategies = {s["name"] for s in tool(client, "list_strategies")["strategies"]}
+    assert "close_to_open" in strategies
+    bt = tool(client, "run_backtest", strategy="close_to_open", symbols=["QQQ"], start="2016-05-02", end="2020-12-31")
+    assert "error" not in bt, bt
+    assert "comparison" in bt["metrics"] and "intraday" in bt["equity_curve"][0]
+    page = client.get(f"/backtests/{bt['id']}").text
+    assert "Intraday only" in page

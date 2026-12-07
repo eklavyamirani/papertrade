@@ -120,3 +120,103 @@ def test_futures_settlement(env):
     variation = [a for a in b.activity("alice", acct["id"]) if a["kind"] == "variation"]
     assert len(variation) == 1
     assert variation[0]["cash"] == pytest.approx((settle - fill) * 2 * 5, abs=0.01)
+
+
+# ------------------------------------------------- market-on-open / close (#3)
+def _bar(provider, sym, day):
+    return provider.bars(sym, day, day).loc[str(day)]
+
+
+def test_opg_placed_after_close_fills_at_next_official_open(env):
+    b, clk, provider = env
+    acct = b.create_account("alice", "Overnight")
+    assert b.place("alice", acct["id"], OrderSpec([Leg("QQQ", Side.BUY, 10)]))["status"] == "filled"
+    clk.at = datetime(2026, 12, 3, 16, 10, tzinfo=ET)
+    pv = b.preview("alice", acct["id"], OrderSpec([Leg("QQQ", Side.SELL, 10)], tif="opg"))
+    assert pv["session_date"] == "2026-12-04" and pv["fill_price_source"].startswith("open")
+    o = b.place("alice", acct["id"], OrderSpec([Leg("QQQ", Side.SELL, 10)], tif="opg"))
+    assert o["status"] == "open" and o["session_date"] == "2026-12-04" and "official open" in o["message"]
+    clk.at = datetime(2026, 12, 4, 9, 0, tzinfo=ET)  # pre-market: not due
+    provider._today = date(2026, 12, 4)
+    assert b.process_open_orders() == 0
+    clk.at = datetime(2026, 12, 4, 9, 30, 20, tzinfo=ET)
+    assert b.process_open_orders() == 1
+    filled = b.orders("alice", acct["id"], "filled")[0]
+    official_open = float(_bar(provider, "QQQ", date(2026, 12, 4))["open"])
+    assert filled["fill_prices"]["QQQ"] == pytest.approx(official_open, abs=1e-4)
+    assert filled["price_source"] == "open"
+    assert provider.quote("QQQ").last != pytest.approx(official_open)  # not the quote
+
+
+def test_opg_falls_back_to_last_quote_when_no_bar(env, monkeypatch):
+    b, clk, provider = env
+    acct = b.create_account("alice", "Main")
+    clk.at = datetime(2026, 12, 3, 17, 0, tzinfo=ET)
+    b.place("alice", acct["id"], OrderSpec([Leg("SPY", Side.BUY, 1)], tif="opg"))
+    provider._today = date(2026, 12, 4)
+
+    def no_bars(*a, **k):
+        raise RuntimeError("no bar yet")
+
+    monkeypatch.setattr(provider, "bars", no_bars)
+    clk.at = datetime(2026, 12, 4, 9, 30, 30, tzinfo=ET)
+    assert b.process_open_orders() == 0  # waits for the bar until 09:31
+    clk.at = datetime(2026, 12, 4, 9, 31, tzinfo=ET)
+    assert b.process_open_orders() == 1
+    o = b.orders("alice", acct["id"], "filled")[0]
+    assert o["price_source"] == "last" and o["fill_prices"]["SPY"] == pytest.approx(provider.quote("SPY").last)
+
+
+def test_cls_fills_at_official_close_and_cutoff(env):
+    b, clk, provider = env
+    acct = b.create_account("alice", "Main")
+    clk.at = datetime(2026, 12, 3, 15, 55, tzinfo=ET)
+    with pytest.raises(BrokerError, match="too late"):
+        b.place("alice", acct["id"], OrderSpec([Leg("QQQ", Side.BUY, 5)], tif="cls"))
+    clk.at = datetime(2026, 12, 3, 11, 0, tzinfo=ET)
+    o = b.place("alice", acct["id"], OrderSpec([Leg("QQQ", Side.BUY, 5)], tif="cls"))
+    assert o["status"] == "open" and o["session_date"] == "2026-12-03"
+    clk.at = datetime(2026, 12, 3, 15, 59, tzinfo=ET)
+    assert b.process_open_orders() == 0
+    clk.at = datetime(2026, 12, 3, 16, 5, tzinfo=ET)
+    assert b.process_open_orders() == 1
+    o = b.orders("alice", acct["id"], "filled")[0]
+    assert o["price_source"] == "close"
+    assert o["fill_prices"]["QQQ"] == pytest.approx(float(_bar(provider, "QQQ", date(2026, 12, 3))["close"]), abs=1e-4)
+
+
+def test_regular_fill_records_bid_ask_source(env):
+    b, _, _ = env
+    acct = b.create_account("alice", "Main")
+    o = b.place("alice", acct["id"], OrderSpec([Leg("AAPL", Side.BUY, 1)]))
+    assert o["price_source"] == "bid_ask" and o["preview"]["legs"][0]["price_source"] == "ask"
+
+
+# ------------------------------------------------------------ early close (#4)
+def test_early_close_day_orders_expire_at_1315(env):
+    b, clk, provider = env
+    acct = b.create_account("alice", "Main")
+    clk.at = datetime(2026, 12, 24, 12, 0, tzinfo=ET)
+    provider._today = date(2026, 12, 24)
+    px = provider.quote("MSFT").last
+    o = b.place("alice", acct["id"], OrderSpec([Leg("MSFT", Side.BUY, 1)], OrderType.LIMIT, limit_price=round(px * 0.5, 2)))
+    assert o["session_date"] == "2026-12-24"
+    clk.at = datetime(2026, 12, 24, 14, 0, tzinfo=ET)  # NYSE closed at 13:00
+    late = b.place("alice", acct["id"], OrderSpec([Leg("MSFT", Side.BUY, 1)]))
+    assert late["status"] == "open" and late["session_date"] == "2026-12-28"
+    assert b.process_open_orders() == 0  # no fills at the stale 13:00 price
+    assert "equities" in b.end_of_day()
+    assert b.orders("alice", acct["id"], "expired")[0]["id"] == o["id"]
+    assert b.orders("alice", acct["id"], "open")[0]["id"] == late["id"]
+
+
+def test_migrate_adds_price_source_to_existing_orders_table(tmp_path):
+    from sqlalchemy import inspect, text
+    engine = db.make_engine(f"sqlite:///{tmp_path}/old.db")
+    db.migrate(engine)
+    with engine.begin() as c:
+        c.execute(text("alter table orders drop column price_source"))
+    assert "price_source" not in {c["name"] for c in inspect(engine).get_columns("orders")}
+    assert "added orders.price_source" in db.migrate(engine)
+    assert "price_source" in {c["name"] for c in inspect(engine).get_columns("orders")}
+    assert "added orders.price_source" not in db.migrate(engine)  # idempotent

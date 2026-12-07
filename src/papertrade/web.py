@@ -356,6 +356,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         series = {"Strategy": [(p["day"], p["equity"]) for p in curve]}
         if curve and "benchmark" in curve[0]:
             series[f"Benchmark ({r['metrics'].get('benchmark_symbol')})"] = [(p["day"], p["benchmark"]) for p in curve]
+        if curve and "intraday" in curve[0]:
+            series["Intraday only (open to close)"] = [(p["day"], p["intraday"]) for p in curve]
         return page(request, "backtest.html", r=r, chart=line_chart(series))
 
     @app.post("/backtests/{run_id}/delete")
