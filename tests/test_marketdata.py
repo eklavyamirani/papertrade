@@ -89,3 +89,17 @@ def test_futures_quote_uses_the_continuous_series(yahoo, monkeypatch):
         assert q.symbol == "/ESH27" and (q.bid, q.ask) == (6799.75, 6800.25)
     finally:
         del ROWS["ES=F"]
+
+
+def test_synthetic_quotes_are_two_sided_at_any_time(monkeypatch):
+    from datetime import datetime
+
+    from papertrade import marketdata
+    from papertrade.clock import ET
+    from papertrade.marketdata import SyntheticProvider
+    p = SyntheticProvider()
+    for minute in range(0, 24 * 60, 7):  # the intraday wiggle moves prices through rounding edges
+        monkeypatch.setattr(marketdata, "now_et", lambda m=minute: datetime(2026, 12, 7, m // 60, m % 60, tzinfo=ET))
+        for sym in ("NVDA", "MSFT", "F", "SPY"):
+            q = p.quote(sym)
+            assert q.bid < q.ask, (minute, sym, q)

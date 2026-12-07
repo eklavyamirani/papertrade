@@ -385,7 +385,8 @@ class SyntheticProvider(Provider):
             return Quote(inst.symbol, round(px * 0.98, 2), round(px * 1.02 + 0.01, 2), round(px, 2), time.time(), "synthetic")
         last = self._spot(inst)
         spread = max(0.01, round(last * 0.0002, 2))
-        return Quote(inst.symbol, round(last - spread / 2, 2), round(last + spread / 2, 2), last, time.time(), "synthetic")
+        bid = round(last - spread / 2, 2)
+        return Quote(inst.symbol, bid, round(bid + spread, 2), last, time.time(), "synthetic")  # ask > bid always
 
     def _vol(self, underlying: str) -> float:
         return 0.15 + (self._seed(underlying) % 30) / 100
