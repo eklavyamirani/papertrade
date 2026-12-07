@@ -225,8 +225,8 @@ class Broker:
             sd = self._session_date_for(insts, at, spec.tif)
             return (f"{AUCTION_TIFS[spec.tif]}: the official {AUCTION_TIFS[spec.tif]} of {sd} from the daily bar "
                     f"(the last quote if no bar yet); the price shown is today's quote, an estimate")
-        return ("bid_ask: buys fill at the ask, sells at the bid when the quote has them; "
-                "otherwise last: the last price +/- 2 bps")
+        return ("bid_ask: buys fill at the ask, sells at the bid when the quote has a firm bid/ask (options); "
+                "otherwise last: the last price +/- 2 bps (stocks and futures: Yahoo's bid/ask is indicative)")
 
     def _check_instruments(self, insts: list[ins.Instrument], at: datetime) -> None:
         today = at.astimezone(clock.ET).date()

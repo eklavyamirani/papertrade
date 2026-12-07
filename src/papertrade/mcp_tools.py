@@ -94,14 +94,17 @@ def build_mcp(broker: Broker, provider: Provider, store: BacktestStore, *, app_u
     @_tool_errors
     async def get_quotes(symbols: Annotated[list[str], Field(max_length=25)]) -> dict:
         """Latest quotes (delayed) for stocks, options (OCC) or futures. `ts` is the quote
-        time (ISO, UTC). `bid_ask` is "available" or "unavailable": unavailable means the feed
-        has no two-sided quote for the symbol right now (outside hours, or the feed failed),
-        not that the market is closed; use market_clock for that."""
+        time (ISO, UTC). `bid_ask`: "available" (options: fills use it), "indicative" (stocks,
+        ETFs, futures: Yahoo's single-venue bid/ask, often wider than the real market; shown
+        only, fills and `mid` use the last price) or "unavailable" (no two-sided quote right
+        now, or one inconsistent with the last trade). Unavailable does not mean the market is
+        closed; use market_clock for that."""
         parsed = [ins.parse(s).symbol for s in symbols]
         qs = await run(provider.quotes, parsed)
         return {"quotes": [{"symbol": s, "bid": q.bid, "ask": q.ask, "bid_size": q.bid_size, "ask_size": q.ask_size,
                             "last": q.last, "mid": q.mid,
-                            "bid_ask": "available" if q.has_bid_ask else "unavailable",
+                            "bid_ask": ("unavailable" if not q.has_bid_ask else
+                                        "indicative" if q.indicative else "available"),
                             "ts": datetime.fromtimestamp(q.ts, UTC).isoformat(timespec="seconds") if q.ts else None,
                             "source": q.source}
                            for s, q in qs.items()],
@@ -279,8 +282,8 @@ def build_mcp(broker: Broker, provider: Provider, store: BacktestStore, *, app_u
         at the official open of the next session, from the daily bar) or cls (market-on-close:
         fills at the official close of today's session, or of the next one once today's has
         passed; refused in the last 10 minutes before the close). opg/cls: stocks and ETFs,
-        market orders only. Other fills take the ask (buy) / bid (sell) when the quote has
-        them, else the last price +/- 2 bps; `price_source` says which."""
+        market orders only. Other option fills take the ask (buy) / bid (sell); stock and
+        futures fills take the last price +/- 2 bps; `price_source` says which."""
         u = _user()
         return await run(broker.preview, u, broker.resolve_account(u, account),
                          _spec(legs, order_type, limit_price, stop_price, tif))
@@ -305,8 +308,8 @@ def build_mcp(broker: Broker, provider: Provider, store: BacktestStore, *, app_u
         at the official open of the next session, from the daily bar) or cls (market-on-close:
         fills at the official close of today's session, or of the next one once today's has
         passed; refused in the last 10 minutes before the close). opg/cls: stocks and ETFs,
-        market orders only. Other fills take the ask (buy) / bid (sell) when the quote has
-        them, else the last price +/- 2 bps; `price_source` says which."""
+        market orders only. Other option fills take the ask (buy) / bid (sell); stock and
+        futures fills take the last price +/- 2 bps; `price_source` says which."""
         u = _user()
         return await run(broker.place, u, broker.resolve_account(u, account),
                          _spec(legs, order_type, limit_price, stop_price, tif), "mcp", note)
