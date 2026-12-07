@@ -35,6 +35,7 @@ from .pricing import bs_greeks, implied_vol, year_fraction
 log = logging.getLogger(__name__)
 
 RISK_FREE = 0.04
+BID_ASK_TOLERANCE = 0.01  # drop a Yahoo bid/ask that the last price is more than 1% outside
 
 
 @dataclass
@@ -227,9 +228,12 @@ class YahooProvider(Provider):
         bid, ask = _num(r.get("bid")), _num(r.get("ask"))
         if bid is None or ask is None or ask < bid:
             bid = ask = None
+        elif not bid * (1 - BID_ASK_TOLERANCE) <= last <= ask * (1 + BID_ASK_TOLERANCE):
+            bid = ask = None  # inconsistent with the last trade (seen live: QQQ last 645, bid/ask 717)
         ts = _num(r.get("regularMarketTime")) or time.time()
-        return Quote(key, bid, ask, last, ts, "yahoo (delayed)",
-                     _num(r.get("bidSize")) if bid else None, _num(r.get("askSize")) if ask else None)
+        return Quote(key, bid, ask, last, ts, "yahoo (delayed; bid/ask indicative)",
+                     _num(r.get("bidSize")) if bid else None, _num(r.get("askSize")) if ask else None,
+                     indicative=True)
 
     def _from_fast_info(self, key: str) -> Quote | None:
         try:

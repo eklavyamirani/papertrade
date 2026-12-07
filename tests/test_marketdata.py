@@ -14,6 +14,9 @@ ROWS = {
     "NVDA": {"symbol": "NVDA", "regularMarketPrice": 181.02, "bid": 181.0, "ask": 181.04, "bidSize": 12, "askSize": 9,
              "regularMarketTime": 1796656801},
     "QQQ": {"symbol": "QQQ", "regularMarketPrice": 600.0, "bid": 0, "ask": 0, "regularMarketTime": 1796656802},
+    # seen in production on 2026-12-07: a stale bid/ask 11% above the last trade, and a 2%-wide one
+    "QQQX": {"symbol": "QQQX", "regularMarketPrice": 645.33, "bid": 717.24, "ask": 717.49, "bidSize": 1, "askSize": 1},
+    "NVDX": {"symbol": "NVDX", "regularMarketPrice": 132.39, "bid": 130.0, "ask": 132.67, "bidSize": 1, "askSize": 4},
 }
 
 
@@ -103,3 +106,17 @@ def test_synthetic_quotes_are_two_sided_at_any_time(monkeypatch):
         for sym in ("NVDA", "MSFT", "F", "SPY"):
             q = p.quote(sym)
             assert q.bid < q.ask, (minute, sym, q)
+
+
+def test_yahoo_stock_bid_ask_is_indicative_and_never_priced_from(yahoo):
+    from papertrade.core import Side
+    stale = yahoo.quote("QQQX")
+    assert stale.bid is None and stale.ask is None and stale.last == 645.33  # dropped: last 11% outside
+    wide = yahoo.quote("NVDX")
+    assert (wide.bid, wide.ask) == (130.0, 132.67) and wide.indicative and wide.has_bid_ask
+    assert wide.mid == 132.39  # valuation uses the last price
+    assert wide.natural(Side.BUY) == pytest.approx(132.39 * 1.0002)  # fills: last + 2 bps, not the ask
+    assert wide.natural(Side.SELL) == pytest.approx(132.39 * 0.9998)
+    assert wide.natural_source(Side.BUY) == "last"
+    opt = yahoo.quote(yahoo.chain("MSFT", date(2026, 12, 18))[1][0].symbol)
+    assert not opt.indicative and opt.natural(Side.BUY) == 9.4  # option fills still take the ask

@@ -432,6 +432,9 @@ class Quote:
     source: str = ""
     bid_size: float | None = None
     ask_size: float | None = None
+    # Indicative bid/ask are shown but never priced from (Yahoo's stock/futures bid/ask: a
+    # single venue, often wide or stale): mid, fills and valuation use the last price.
+    indicative: bool = False
 
     @property
     def has_bid_ask(self) -> bool:
@@ -439,15 +442,16 @@ class Quote:
 
     @property
     def mid(self) -> float | None:
-        if self.bid and self.ask and self.ask >= self.bid > 0:
-            return (self.bid + self.ask) / 2
+        if not self.indicative and self.has_bid_ask:
+            return (self.bid + self.ask) / 2  # type: ignore[operator]
         return self.last
 
     def natural(self, side: Side, slippage_bps: float = 2.0) -> float | None:
-        """The price a marketable order would get: the ask to buy, the bid to sell."""
-        if side is Side.BUY and self.ask and self.ask > 0:
+        """The price a marketable order would get: the ask to buy, the bid to sell (the last
+        price +/- slippage when there is no firm bid/ask)."""
+        if side is Side.BUY and self.ask and self.ask > 0 and not self.indicative:
             return self.ask
-        if side is Side.SELL and self.bid and self.bid > 0:
+        if side is Side.SELL and self.bid and self.bid > 0 and not self.indicative:
             return self.bid
         if self.last is None:
             return None
@@ -456,9 +460,9 @@ class Quote:
 
     def natural_source(self, side: Side) -> str | None:
         """Where ``natural`` takes its price from: ask, bid, or last (with slippage)."""
-        if side is Side.BUY and self.ask and self.ask > 0:
+        if side is Side.BUY and self.ask and self.ask > 0 and not self.indicative:
             return "ask"
-        if side is Side.SELL and self.bid and self.bid > 0:
+        if side is Side.SELL and self.bid and self.bid > 0 and not self.indicative:
             return "bid"
         return "last" if self.last is not None else None
 

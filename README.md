@@ -12,8 +12,8 @@ No real money and no broker connection. Educational use only; nothing here is in
 - **Accounts:** any number per user, cash or margin, each with its own starting cash. Reset or
   archive at will.
 - **Stocks and ETFs:** fractional shares; market, limit, stop and stop-limit orders; day or
-  GTC. Market orders fill at the delayed ask (buys) or bid (sells); when the quote has no
-  bid/ask, at the last price ± 2 bps. Market-on-open (`tif=opg`) and market-on-close
+  GTC. Market orders fill at the delayed last price ± 2 bps (Yahoo's stock bid/ask is shown
+  but not used: see below). Market-on-open (`tif=opg`) and market-on-close
   (`tif=cls`) orders fill at the official open/close from the daily bar. Every fill records
   its `price_source`: `bid_ask`, `last`, `open` or `close`.
 - **Options:** OCC symbols such as `AAPL261218C00150000`, up to four legs per order (verticals,
@@ -46,10 +46,14 @@ No real money and no broker connection. Educational use only; nothing here is in
 - **Market data** comes from Yahoo Finance (`yfinance`). Quotes are delayed about 15 minutes.
   Stock, ETF and futures quotes (bid, ask, sizes, last, quote time) come from Yahoo's batch
   quote endpoint (`/v7/finance/quote`, the one `Ticker.info` uses); option quotes come from
-  the chain. In `get_quotes`, `bid_ask: "unavailable"` (bid and ask null) means the feed has no
-  two-sided quote for the symbol right now: Yahoo sends none (often outside hours) or the
-  quote endpoint failed and the app fell back to `fast_info`, which has only the last price.
-  It does not mean the market is closed: use `market_clock`. `ts` is Yahoo's quote time.
+  the chain. Yahoo's stock/ETF/futures bid/ask is a single venue's, often much wider than the
+  real market (seen: NVDA 130.00/132.67 with the last at 132.39) and sometimes stale (QQQ
+  717.24/717.49 with the last at 645.33). So `get_quotes` shows it as `bid_ask: "indicative"`,
+  and fills, `mid` and valuations use the last price. A bid/ask the last price is more than
+  1% outside is dropped. `bid_ask: "unavailable"` (bid and ask null) means there is no usable
+  two-sided quote right now: Yahoo sends none (often outside hours), it was dropped, or the
+  quote endpoint failed and the app fell back to `fast_info` (last price only). It does not
+  mean the market is closed: use `market_clock`. `ts` is Yahoo's quote time.
   Option bid/ask can be zero outside market hours; the last price is used then.
 - **Opening/closing prices:** `tif=opg` fills at the session's official open from the daily
   bar; if there is still no bar at 09:31 ET, at the quote's last price (`price_source: last`).
